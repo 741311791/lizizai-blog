@@ -9,7 +9,9 @@
 import type { PodcastItem } from '@/types/index';
 
 // R2 统一走自定义域（CF CDN，2026-10-01 从 r2.dev 免费子域迁移完毕，存量已全量重写）
-export const R2_BASE = process.env.R2_PUBLIC_URL || 'https://lizizai-blog.lihehua.xyz';
+// 2026-12 旧基础设施域名到期失效，自定义域换绑到主域子域 cdn.lizizai.xyz
+//（R2 存量 URL 由 workers/feishu-blog-sync/src/rewrite-r2-host.ts 一次性重写）
+export const R2_BASE = process.env.R2_PUBLIC_URL || 'https://cdn.lizizai.xyz';
 
 /**
  * 解析播客列表：将 contentTypes.podcast.items 中的文件名转为完整 R2 URL

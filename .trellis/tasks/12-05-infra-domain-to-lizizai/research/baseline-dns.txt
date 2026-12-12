@@ -1,0 +1,19 @@
+# 迁移前基线（UTC 2026-12-12T05:36:18Z）
+
+## DoH via cloudflare-dns.com
+lizizai.xyz NS -> Status 0 | ns1.vercel-dns.com. ; ns2.vercel-dns.com.
+lizizai.xyz A -> Status 0 | 216.198.79.1 ; 64.29.17.1
+lizizai.xyz AAAA -> Status 0 | 
+lizizai.xyz CNAME -> Status 0 | 
+lizizai.xyz TXT -> Status 0 | "v=spf1 include:_spf.resend.com ~all"
+lizizai.xyz MX -> Status 0 | 
+lizizai.xyz CAA -> Status 0 | 0 issue "letsencrypt.org" ; 0 issue "pki.goog" ; 0 issue "sectigo.com"
+lizizai.xyz DS -> Status 0 | 
+www.lizizai.xyz A -> Status 0 | 64.29.17.1 ; 64.29.17.65
+www.lizizai.xyz CNAME -> Status 0 | 
+_dmarc.lizizai.xyz TXT -> Status 0 | "v=DMARC1; p=none;" ; "v=DMARC1; p=none; rua=mailto:dmarc@lizizai.xyz"
+zz-baseline-probe.lizizai.xyz A -> Status 0 | 216.198.79.65 ; 64.29.17.1
+
+## HTTP
+https://lizizai.xyz/ -> 200 location=
+https://www.lizizai.xyz/ -> 307 location=https://lizizai.xyz/

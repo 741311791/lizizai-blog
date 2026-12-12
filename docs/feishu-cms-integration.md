@@ -276,7 +276,7 @@ crons = ["0 3 * * *"]   # 每天北京时间 11:00
 Worker 暴露一个 HTTP 端点：
 
 ```
-POST https://sync.lihehua.xyz/sync
+POST https://sync.lizizai.xyz/sync
 Header: X-Sync-Token: {一个预设的 secret token}
 ```
 

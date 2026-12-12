@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/workers/index.md", "reason": "Workers / CLI 层规范入口，界定 workers/ 下改动的适用范围"}
+{"file": ".trellis/spec/workers/feishu-sync-incremental.md", "reason": "同步器写 R2 索引的契约；R2_PUBLIC_URL 影响封面 URL 写侧"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "本次改动跨 workflow env、Worker CLI、Next 配置、前端工具函数多层"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "改常量 / 域名值前的全局搜索与复用检查"}
+{"file": ".trellis/tasks/12-05-infra-domain-to-lizizai/research/inventory.md", "reason": "环境事实、旧→新主机名映射、R2 对象统计、验证命令"}

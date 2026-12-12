@@ -5,9 +5,9 @@
  * 所有 URL 通过环境变量配置，方便部署时切换
  *
  * 服务端点：
- * - emaction: like.lihehua.xyz — 点赞/反应系统
- * - Webviso: view.lihehua.xyz — 浏览计数
- * - cf-comment: comment.lihehua.xyz — 评论系统（iframe 嵌入）
+ * - emaction: like.lizizai.xyz — 点赞/反应系统
+ * - Webviso: view.lizizai.xyz — 浏览计数
+ * - cf-comment: comment.lizizai.xyz — 评论系统（iframe 嵌入）
  */
 
 // ============= 服务端点配置 =============

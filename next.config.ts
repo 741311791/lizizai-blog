@@ -8,16 +8,11 @@ const withNextIntl = createNextIntlPlugin();
 const nextConfig: NextConfig = {
   images: {
     remotePatterns: [
-      // Worker 同步域名（兼容旧数据中残留的图片 URL）
+      // R2 自定义域名（2026-12 随基础设施域名迁移换绑到主域子域；
+      // 旧主机名已全部失效，不再保留兼容条目）
       {
         protocol: 'https',
-        hostname: 'feishu-blog-sync.lihehua.xyz',
-        pathname: '/**',
-      },
-      // R2 自定义域名（已在 Cloudflare Dashboard 修复）
-      {
-        protocol: 'https',
-        hostname: 'lizizai-blog.lihehua.xyz',
+        hostname: 'cdn.lizizai.xyz',
         pathname: '/**',
       },
     ],

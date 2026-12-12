@@ -78,7 +78,7 @@ lark-cli docs +update --doc <doc-token> --command block_replace \
 ```bash
 gh workflow run feishu-sync.yml --ref main        # 触发增量同步
 # 同步完成后从 articles.json 取真实 slug（中文 slug 由 sync.ts slugify 生成，勿自行推导）：
-curl -s https://lizizai-blog.lihehua.xyz/blog-data/articles.json | python3 -c "..."
+curl -s https://cdn.lizizai.xyz/blog-data/articles.json | python3 -c "..."
 ```
 
 - 页面上线走 ISR（≤1 小时自动刷新）；急可调 `/api/revalidate`

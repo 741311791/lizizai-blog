@@ -1,0 +1,27 @@
+# Vercel DNS 导出（lizizai.xyz，2026-12-12 切 NS 之前）
+
+来源：`vercel dns ls`。原始输出还包含同一账号下其它域名的记录，入库前已删除，只保留本任务涉及的 lizizai.xyz。
+
+记录名 | 类型 | 值 | 备注
+--- |--- |--- |---
+CNAME | CNAME | `_domainconnect.vercel-dns.com.` | 
+_acme-challenge | TXT | `wUqtVKR5fZwy7hOI88YLZduNG_k8Ak3nVxH1o08xa-w` | Vercel 自动维护，未迁移
+_dmarc | TXT | `v=DMARC1; p=none; rua=mailto:dmarc@lizizai.xyz` | 已镜像
+send | TXT | `v=spf1 include:amazonses.com ~all` | 已镜像（Amazon SES）
+_dmarc | TXT | `v=DMARC1; p=none;` | 已镜像
+@ | TXT | `v=spf1 include:_spf.resend.com ~all` | apex SPF，已镜像
+resend._domainkey | TXT | `p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQD0q5Uwli0V3oj6lRyX9XNlZzvE2yxUS0IlZ67r/lH9W+Clq+Pj97YooP3xKUysE9Eb8rszYH3xBB2iaMG1u/mhzVPDhYMuwB2OoZz5upY5jtu2WuJxaYk9urC8ufveR3+DDxN4zwgXeA8D7lE/g+guzVcU48WManwWCCV1zHWHXwIDAQAB` | 已镜像（Resend DKIM）
+_acme-challenge | TXT | `ZfTk3krNfo3AZkMMG7xdr-u_R7TdYbfTbjdMFwiC9iA` | Vercel 自动维护，未迁移
+send | MX | `10 feedback-smtp.us-east-1.amazonses.com.` | 已镜像（Amazon SES）
+
+## 切换后在 Vercel DNS 里补的过渡记录
+
+NS 切换后，解析器最长 24 小时内仍可能查询 Vercel DNS。为了让仍走旧 NS 的访问者（含 Vercel 构建机）也能到达 Cloudflare，
+给 5 个新名字各加了 2 条 A 记录，指向 Cloudflare 为本 zone 分配的代理地址：
+
+| 记录名 | 类型 | 值 |
+|---|---|---|
+| cdn / like / view / comment / sync | A | 104.21.95.63 |
+| cdn / like / view / comment / sync | A | 172.67.143.91 |
+
+这些记录只对仍持有旧 NS 缓存的解析器有意义，缓存过期后不再被查询。

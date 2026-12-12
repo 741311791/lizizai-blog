@@ -35,8 +35,9 @@ async function main() {
     FEISHU_APP_SECRET: process.env.FEISHU_APP_SECRET!,
     FEISHU_FOLDER_TOKEN: process.env.FEISHU_FOLDER_TOKEN || 'RnSDfNdqZlcEtud4JjpcjtpKncg',
     R2_BASE_PATH: process.env.R2_BASE_PATH || 'blog-data',
-    // 写侧兜底与生产 workflow 一致（自定义域，2026-10-01 从 r2.dev 迁移，消除限流）
-    R2_PUBLIC_URL: process.env.R2_PUBLIC_URL || 'https://lizizai-blog.lihehua.xyz',
+    // 写侧兜底与生产 workflow 一致（自定义域，2026-10-01 从 r2.dev 迁移，消除限流；
+    // 2026-12 旧基础设施域名到期失效，换绑到主域子域）
+    R2_PUBLIC_URL: process.env.R2_PUBLIC_URL || 'https://cdn.lizizai.xyz',
   };
 
   const args = process.argv.slice(2);

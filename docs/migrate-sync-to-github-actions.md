@@ -451,6 +451,12 @@ name = "feishu-blog-sync"
 main = "src/index.ts"
 compatibility_date = "2024-01-01"
 
+# Custom Domains（Cloudflare 自动管理 DNS，生成 AAAA 记录）
+# 必须位于所有表头（[[r2_buckets]] / [vars]）之前才是顶层配置：写在表头之后会被当成该表的一个键
+routes = [
+  { pattern = "sync.lizizai.xyz", custom_domain = true }
+]
+
 [[r2_buckets]]
 binding = "R2"
 bucket_name = "lizizai-blog"
@@ -463,11 +469,7 @@ bucket_name = "lizizai-blog"
 FEISHU_APP_ID = "cli_a951d50564f89bb5"
 FEISHU_FOLDER_TOKEN = "RnSDfNdqZlcEtud4JjpcjtpKncg"
 R2_BASE_PATH = "blog-data"
-R2_PUBLIC_URL = "https://pub-7fc5ed7acc9844ab99297fa6b47f55e6.r2.dev"
-
-routes = [
-  { pattern = "feishu-blog-sync.lihehua.xyz", custom_domain = true }
-]
+R2_PUBLIC_URL = "https://cdn.lizizai.xyz"
 ```
 
 ---

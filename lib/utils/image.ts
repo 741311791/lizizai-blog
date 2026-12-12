@@ -27,12 +27,15 @@ export function getCardImageUrl(
 /**
  * 检查图片是否来自 R2 CDN（已通过 CDN 分发，无需 Next.js 再次优化）
  *
+ * 命中 R2 自定义域 cdn.lizizai.xyz（2026-12 自已失效的旧基础设施域名换绑而来）
+ * 或 r2.dev 免费子域。本函数被客户端组件引用，只做纯字符串判断，不引入任何 import。
+ *
  * R2 CDN 图片直接由 Cloudflare 边缘节点分发，经 Next.js /_next/image 代理
  * 反而会增加下载延迟，导致超时（7s）返回 500。
  * 本地默认封面（public/）不受影响，正常走优化。
  */
 export function isR2CdnImage(imageUrl: string): boolean {
-  return imageUrl.includes('.r2.dev') || imageUrl.includes('lihehua.xyz');
+  return imageUrl.includes('.r2.dev') || imageUrl.includes('cdn.lizizai.xyz');
 }
 
 /**

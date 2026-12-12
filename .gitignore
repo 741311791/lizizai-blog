@@ -62,5 +62,7 @@ blog-series/.upload/
 blog-series/.gemini/
 # herdr 会话产物
 .herdr/
+# R2 主机名改写脚本（rewrite-r2-host.ts）的回滚清单：一次性迁移产物，不入库
+workers/feishu-blog-sync/.rewrite-manifests/
 # 根目录临时截图
 /resume-mobile-*.png
