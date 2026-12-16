@@ -137,7 +137,7 @@ flowchart TD
 
 | 子文件夹 | 类型 | 内容 |
 |---------|------|------|
-| `文章` / `article` | article | 主 docx + 可选 `cover.{png,jpg,webp}` |
+| `文章` / `article` | article | 主 docx + 可选封面（`cover.<ext>`，或 `cover` 后接 `-`、`_`、空格再接后缀的图片，如 `cover-2026-12-13.png`） |
 | `播客` / `podcast` | podcast | 同名文件组（音频 + 封面 + 文字稿） |
 | `PPT` / `ppt` | slides | `index.html` + `slides/` + `shared/` |
 | `html` | html | 独立 HTML（lizizai-html 规范） |
@@ -151,12 +151,17 @@ blog-data/
 └── articles/{categorySlug}/{slug}/
     ├── meta.json                    # 元数据（含 contentTypes + syncCheckpoints）
     ├── content.md                   # 文章正文 markdown
-    ├── cover.png / cover-thumb.webp # 封面原图 + 400px 缩略图
+    ├── cover.png / cover-thumb.webp # 封面原图 + 800×450 WebP 缩略图（16:9）
     ├── images/                      # 文章内图片
     ├── podcast/                     # 播客音频/封面/文字稿
     ├── slides/                      # PPT 静态资源
     └── html/index.html              # HTML 内容（iframe 源）
 ```
+
+封面与缩略图（规则在 `workers/feishu-blog-sync/src/lib/cover-image.ts`）：
+
+- **封面文件名**：`文章` 子文件夹里的 `cover.<ext>`，或 `cover` 后接 `-`、`_`、空格再接后缀的图片（ext 为 png / jpg / jpeg / webp / gif；如 `cover.png`、`cover-2026-12-13.png`、`cover_v2.jpg`）；`cover` 后直接跟其它字符的不算（如 `coverimage.png`）。非图片与子文件夹不算；多个时优先不带后缀的 `cover.<ext>`，否则取最近修改的。上传到 R2 统一命名为 `cover.<ext>`。
+- **缩略图** `cover-thumb.webp` 固定 800×450 WebP（质量 80，16:9）：16:9 的封面等比缩小不裁切，其它比例居中裁切填满。存量缩略图用 `workers/feishu-blog-sync/src/backfill-cover-thumb.ts` 回填（默认预演，`--apply` 才写入，可重复执行）。
 
 ### 4.4 增量同步策略
 
@@ -282,7 +287,7 @@ flowchart LR
 ```
 
 - **前端**：push main → Vercel 自动构建部署（ISR）
-- **内容同步**：GitHub Actions `feishu-sync.yml`，schedule `0 1 * * *`（北京 09:00，cron 常滞后）+ `workflow_dispatch`（支持 `force_sync` 全量）。详见 `docs/migrate-sync-to-github-actions.md`
+- **内容同步**：GitHub Actions `feishu-sync.yml`，schedule `0 1 * * *`（北京 09:00，cron 常滞后）+ `workflow_dispatch`（支持 `force_sync` 全量、`only` 定向强制同步）。补同步个别文章用 `--only 2026-12-13,2026-12-14`：只让文件夹名包含关键字的文章跳过增量判断，其余照常增量，检查点口径不变；关键字一个都没命中时以退出码 2 结束（同时勾选 `force_sync` 时所有文章本来就会同步，只打印警告）。详见 `docs/migrate-sync-to-github-actions.md`
 - **Worker 代码**：`workers/feishu-blog-sync/` 保留，但生产由 GitHub Actions 跑 `src/cli.ts`，`wrangler.toml` triggers 已注释
 
 ### 环境与密钥

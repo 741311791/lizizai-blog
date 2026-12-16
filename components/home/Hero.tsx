@@ -94,7 +94,7 @@ export default async function Hero({ article, locale }: { article: Article; loca
           {/* 左侧大图 — 占 3 列（60%） */}
           <div className="lg:col-span-3">
             <Link href={`/article/${article.slug}`} className="group block">
-              <div className="relative aspect-[16/10] overflow-hidden rounded-xl bg-muted ring-1 ring-white/10 transition-shadow duration-500 group-hover:ring-primary/30">
+              <div className="relative aspect-video overflow-hidden rounded-xl bg-muted ring-1 ring-white/10 transition-shadow duration-500 group-hover:ring-primary/30">
                 <Image
                   src={imageUrl}
                   alt={article.title}

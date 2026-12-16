@@ -45,7 +45,9 @@ export class R2Client {
       if (!resp.Body) return null;
       // AWS SDK v3 Body 是 ReadableStream，转为 ArrayBuffer
       const bytes = await resp.Body.transformToByteArray();
-      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      // bytes.buffer 的声明类型含 SharedArrayBuffer，slice 的返回值因此是联合类型；
+      // SDK 返回的字节数组实际由普通 ArrayBuffer 承载，slice 得到的也只会是 ArrayBuffer
+      const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
       return {
         arrayBuffer: async () => buffer,
       };
@@ -62,7 +64,9 @@ export class R2Client {
     value: ArrayBuffer | string,
     options?: { httpMetadata?: { contentType: string } },
   ): Promise<void> {
-    const body = typeof value === 'string' ? new TextEncoder().encode(value) : value;
+    // SDK 的 Body 类型声明只接受 Uint8Array 一类的视图，不接受 ArrayBuffer；
+    // 转成视图不拷贝，请求体字节与 Content-Length 不变
+    const body = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
     await this.s3.send(new PutObjectCommand({
       Bucket: this.bucket,
       Key: key,

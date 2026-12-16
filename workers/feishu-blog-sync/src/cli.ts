@@ -1,12 +1,40 @@
 /**
  * 飞书博客同步 CLI 入口
  *
- * 用法：npx tsx src/cli.ts
+ * 用法：npx tsx src/cli.ts [--force] [--only <关键字[,关键字]>]
+ *   --force        全量同步
+ *   --only a,b     只对文件夹名包含关键字的文章跳过增量判断，其余照常增量
  * 在 GitHub Actions 或本地执行
  */
 
 import { performSync, type SyncEnv, type SyncResult } from './sync';
 import { R2Client } from './lib/r2-client';
+
+/**
+ * 解析 --only：支持 `--only a,b` 与 `--only=a,b`，按逗号拆分、去空白、丢空项。
+ * 重复给出时合并；`--only` 后面没有跟值时当作没给。
+ */
+function parseOnlyArgs(args: string[]): string[] {
+  const keywords: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    let value: string | undefined;
+    if (arg === '--only') {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        value = next;
+        i++;
+      }
+    } else if (arg.startsWith('--only=')) {
+      value = arg.slice('--only='.length);
+    }
+    for (const part of (value || '').split(',')) {
+      const keyword = part.trim();
+      if (keyword.length > 0) keywords.push(keyword);
+    }
+  }
+  return keywords;
+}
 
 async function main() {
   // 验证必要环境变量
@@ -42,10 +70,28 @@ async function main() {
 
   const args = process.argv.slice(2);
   const forceSync = args.includes('--force');
+  const only = parseOnlyArgs(args);
+  const onlyGiven = args.some(a => a === '--only' || a.startsWith('--only='));
+  if (onlyGiven && only.length === 0) {
+    console.warn('[sync] 警告: --only 后面没有有效关键字（空串或只有空白），已忽略');
+  }
 
   console.log(`[sync] 开始${forceSync ? '全量' : '增量'}同步: ${new Date().toISOString()}`);
-  const result = await performSync(env, forceSync);
-  console.log(`[sync] 完成: ${result.articleCount} 篇文章 (同步: ${result.synced}, 跳过: ${result.skipped})`);
+  if (only.length > 0 && !forceSync) {
+    console.log(`[sync] 定向强制同步: ${only.join(',')}（其余按增量）`);
+  }
+  const result = await performSync(env, forceSync, only);
+  console.log(
+    `[sync] 完成: ${result.articleCount} 篇文章 (同步: ${result.synced}, 跳过: ${result.skipped}`
+    + `${only.length > 0 && !forceSync ? `, 定向强制: ${result.forced}` : ''})`,
+  );
+
+  // 给了 --only 却一篇都没命中，多半是关键字写错：打印警告并以退出码 2 结束，
+  // 在 Actions 里直接能看出来。--force 下所有文章本来就都同步了，关键字写错不影响结果，只警告不改变退出码
+  if (only.length > 0 && result.forced === 0) {
+    console.error(`[sync] 警告: --only 关键字没有命中任何文章: ${only.join(',')}${forceSync ? '（本轮为全量同步，不影响结果）' : '（检查关键字是否写错）'}`);
+    if (!forceSync) process.exitCode = 2;
+  }
 }
 
 main().catch(err => {

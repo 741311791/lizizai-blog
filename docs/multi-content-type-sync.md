@@ -35,7 +35,7 @@ Daily News/                                    ← 分类
   {article_name}/                ← 文章文件夹（一篇 = 一个文件夹）
     article/
     │   └── {article_name}        ← 飞书文档（必填）
-    │   └── cover.png             ← 封面图片（选填）
+    │   └── cover.png             ← 封面图片（选填；cover 后直接接扩展名，或接 -、_、空格再接后缀，如 cover-2026-12-13.png）
     podcast/
     │   ├── podcast.mp3              ← 音频（可选）
     │   └── podcast_script.md        ← 逐字稿文档（可选）
@@ -45,6 +45,8 @@ Daily News/                                    ← 分类
         ├── shared/                            ← 共享 CSS
         └── screenshots/                       ← 预渲染截图
 ```
+
+> **封面约定（2026-12 更新）**：`article/` 下的 `cover.<ext>`，或 `cover` 后接 `-`、`_`、空格再接后缀的图片，都算封面（ext 为 png / jpg / jpeg / webp / gif；如 `cover.png`、`cover-2026-12-13.png`、`cover_v2.jpg`）；`cover` 后直接跟其它字符的不算（如 `coverimage.png`）。非图片与子文件夹不算；多个时优先不带后缀的 `cover.<ext>`，否则取最近修改的。上传到 R2 统一命名为 `cover.<ext>`，并生成 `cover-thumb.webp`：800×450 WebP（质量 80，16:9），16:9 的封面不裁切，其它比例居中裁切填满。存量缩略图用 `workers/feishu-blog-sync/src/backfill-cover-thumb.ts` 回填（默认预演，`--apply` 才写入，可重复执行）。
 
 ## 2. R2 存储设计
 
@@ -677,6 +679,8 @@ Worker `performSync()` 同时处理两种目录结构：
 ├── 项目是 docx 文档                  → syncDocument()（旧逻辑）
 └── 其他                              → 跳过
 ```
+
+默认增量，未修改的文章跳过（`docs/incremental-sync-design.md`）。需要补同步个别文章（如补封面）时用 `--only <关键字[,关键字]>`（Actions 的 `only` 输入，多个用逗号分隔）：文件夹名包含关键字的文章跳过增量判断强制同步，其余照常增量，检查点口径不变。`--force` 才是全量，实测约 1 小时 40 分，逼近 workflow 的 60 分钟上限。
 
 ### 迁移路径
 

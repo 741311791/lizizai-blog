@@ -13,6 +13,13 @@ on:
         required: false
         default: 'false'
         type: boolean
+      # 定向强制同步：只对文件夹名包含该关键字的文章跳过增量判断，其余照常增量（多个用逗号分隔）。
+      # 用于补同步已过检查点的个别文章（如补封面），代价远小于 force_sync 全量
+      only:
+        description: '只强制同步文件夹名包含该关键字的文章（多个用逗号分隔）；留空按增量'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   sync:
@@ -57,8 +64,12 @@ jobs:
           R2_BUCKET_NAME: lizizai-blog
           R2_BASE_PATH: blog-data
           R2_PUBLIC_URL: https://cdn.lizizai.xyz
+          # workflow_dispatch 的 only 输入经环境变量传参，不把输入直接拼进 shell；
+          # 定时触发时该输入为空串，行为与以前一致
+          SYNC_ONLY: ${{ inputs.only }}
         # force_sync 为 boolean input，不可用 == 'true' 字符串比较（GH 表达式中恒 false）
-        run: npx tsx src/cli.ts ${{ inputs.force_sync && '--force' || '' }}
+        # ${SYNC_ONLY:+--only "$SYNC_ONLY"}：SYNC_ONLY 非空才追加 --only（bash 的 :+ 参数展开）
+        run: npx tsx src/cli.ts ${{ inputs.force_sync && '--force' || '' }} ${SYNC_ONLY:+--only "$SYNC_ONLY"}
         working-directory: workers/feishu-blog-sync
 
       - name: 刷新前端缓存（ISR 按需 revalidate）

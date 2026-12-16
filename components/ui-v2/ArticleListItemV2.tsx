@@ -118,12 +118,12 @@ function ArticleListItemV2({ article, priority = false }: ArticleListItemV2Props
       </div>
 
       {/* 右侧图片 — 纯白 1px 描边 */}
-      <div className="relative h-24 w-24 flex-shrink-0 overflow-hidden rounded-lg bg-muted ring-1 ring-white/10 sm:h-40 sm:w-40">
+      <div className="relative w-32 aspect-video flex-shrink-0 self-start overflow-hidden rounded-lg bg-muted ring-1 ring-white/10 sm:w-56">
         <Image
           src={imageUrl}
           alt={title}
           fill
-          sizes="(max-width: 640px) 96px, 160px"
+          sizes="(max-width: 640px) 128px, 224px"
           priority={priority}
           className="object-cover transition-transform group-hover:scale-105"
           unoptimized={shouldSkipImageOptimization(imageUrl)}

@@ -169,12 +169,13 @@ function LoadingList() {
     <div className="space-y-0">
       {Array.from({ length: 6 }).map((_, i) => (
         <div key={i} className="flex gap-4 sm:gap-6 py-4 sm:py-6 border-b border-border">
-          <div className="flex-1 space-y-3">
+          {/* 文字列至少与原方形缩略图等高（移动端 96px、桌面 160px）：缩略图占位改成 16:9 后只有 72/126px，行高靠文字列保持不变 */}
+          <div className="flex-1 space-y-3 min-h-24 sm:min-h-40">
             <div className="h-6 w-3/4 rounded bg-muted animate-pulse" />
             <div className="h-4 w-full rounded bg-muted animate-pulse" />
             <div className="h-4 w-1/2 rounded bg-muted animate-pulse" />
           </div>
-          <div className="w-24 h-24 sm:w-40 sm:h-40 rounded-lg bg-muted animate-pulse flex-shrink-0" />
+          <div className="w-32 aspect-video self-start sm:w-56 rounded-lg bg-muted animate-pulse flex-shrink-0" />
         </div>
       ))}
     </div>

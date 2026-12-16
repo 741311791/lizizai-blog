@@ -7,7 +7,7 @@
 
 import { FeishuClient, type FeishuFile } from './feishu';
 import { convertBlocksToMarkdown, type ImageInfo } from './converter';
-import sharp from 'sharp';
+import { buildCoverThumbnail, findCoverFile } from './lib/cover-image';
 
 // ─── 类型定义 ───
 
@@ -89,6 +89,7 @@ export interface SyncResult {
   articleCount: number;
   synced: number;    // 实际同步的文章数
   skipped: number;   // 跳过的文章数（未修改）
+  forced: number;    // 名称命中 --only 关键字的文章数（随后同步失败的也算；与 --force 无关）
 }
 
 // ─── 飞书子文件夹名称常量 ───
@@ -296,10 +297,22 @@ function createTrackedR2(inner: R2Bucket, changes: string[]): R2Bucket {
 // ─── 主流程 ───
 
 /**
- * 执行同步：扫描 → 增量判断 → 仅同步变更文章 → 写入索引
- * 默认增量模式，forceSync=true 时全量同步
+ * --only：名称包含任一关键字的文章跳过增量判断（定向强制）。
+ * 关键字先 trim，trim 后为空的忽略；only 为空时对任何名字都是 false。
  */
-export async function performSync(env: SyncEnv, forceSync = false): Promise<SyncResult> {
+export function isForcedTarget(name: string, only: string[]): boolean {
+  return only.some(k => {
+    const keyword = k.trim();
+    return keyword.length > 0 && name.includes(keyword);
+  });
+}
+
+/**
+ * 执行同步：扫描 → 增量判断 → 仅同步变更文章 → 写入索引
+ * 默认增量模式，forceSync=true 时全量同步；
+ * only 非空时，名称命中关键字的文章也跳过增量判断，其余文章照常增量
+ */
+export async function performSync(env: SyncEnv, forceSync = false, only: string[] = []): Promise<SyncResult> {
   const client = new FeishuClient(env.FEISHU_APP_ID, env.FEISHU_APP_SECRET);
 
   // 1. 扫描根文件夹，生成分类列表
@@ -334,18 +347,24 @@ export async function performSync(env: SyncEnv, forceSync = false): Promise<Sync
   const allArticles: ArticleMeta[] = [];
   const allDocTokens: string[] = [];
   const allFolderTokens: string[] = [];
-  let synced = 0, skipped = 0;
+  let synced = 0, skipped = 0, forcedHits = 0;
 
   for (const category of categories) {
     const items = category.slug === 'uncategorized' ? rootDocFiles : await client.listFiles(category.folderToken);
     console.log(`[sync] ${category.name}: ${items.length} 项`);
 
     for (const item of items) {
+      // --only：名称命中关键字的文章不做增量判断，走与 --force 相同的完整同步路径。
+      // 只换掉这一处判断，检查点口径、跳过逻辑与索引落盘都不变。
+      // 命中数只统计文章条目（文件夹与 docx），在同步之前累加：随后同步失败的也算命中
+      const onlyHit = isForcedTarget(item.name, only);
+      if (onlyHit && (item.type === 'folder' || item.type === 'docx')) forcedHits++;
+      const forced = forceSync || onlyHit;
       try {
         if (item.type === 'folder') {
           // 多内容类型文件夹：深层增量检测
           let syncSubItems: FeishuFile[] | undefined;
-          if (!forceSync) {
+          if (!forced) {
             const { needsSync, cached, subItems } = await blogFolderNeedsSync(client, item, existingMap);
             if (!needsSync && cached) {
               console.log(`  [skip] ${item.name} (未修改)`);
@@ -371,7 +390,7 @@ export async function performSync(env: SyncEnv, forceSync = false): Promise<Sync
           }
         } else if (item.type === 'docx') {
           // 单文档文章（旧格式兼容）：modified_time 增量检测
-          if (!forceSync) {
+          if (!forced) {
             const { needsSync, cached } = docNeedsSync(item, existingMap);
             if (!needsSync && cached) {
               console.log(`  [skip] ${item.name} (未修改)`);
@@ -441,7 +460,7 @@ export async function performSync(env: SyncEnv, forceSync = false): Promise<Sync
     }
   }
 
-  return { articleCount: allArticles.length, synced, skipped };
+  return { articleCount: allArticles.length, synced, skipped, forced: forcedHits };
 }
 
 // ─── 文件夹同步 ───
@@ -477,9 +496,8 @@ async function syncBlogFolder(
   const baseMeta = await syncDocument(client, articleDocs[0], category, env.R2, env.R2_BASE_PATH, env.R2_PUBLIC_URL);
 
   // 1.5 同步封面图 + 自动生成缩略图
-  const coverFile = articleFolderItems.find(f =>
-    f.type !== 'folder' && /^cover\.(png|jpe?g|webp|gif)$/i.test(f.name)
-  );
+  // 封面文件名宽松匹配（cover.png、cover-2026-12-13.png 等），R2 对象名仍统一为 cover.<ext>
+  const coverFile = findCoverFile(articleFolderItems);
   if (coverFile) {
     try {
       const coverData = await client.downloadDriveFile(coverFile.token);
@@ -493,18 +511,15 @@ async function syncBlogFolder(
       });
       baseMeta.coverImage = `${env.R2_PUBLIC_URL}/${coverR2Path}`;
 
-      // 生成 400px 宽 WebP 缩略图
-      const thumbBuffer = await sharp(Buffer.from(coverData))
-        .resize(400, 300, { fit: 'cover', position: 'centre' })
-        .webp({ quality: 80 })
-        .toBuffer();
+      // 生成 800×450（16:9）WebP 缩略图：16:9 的封面不裁切，其它比例居中裁切填满
+      const thumbData = await buildCoverThumbnail(coverData);
       const thumbR2Path = `${r2ArticleDir}/cover-thumb.webp`;
-      await env.R2.put(thumbR2Path, thumbBuffer, {
+      await env.R2.put(thumbR2Path, thumbData, {
         httpMetadata: { contentType: 'image/webp' },
       });
       baseMeta.coverThumbnail = `${env.R2_PUBLIC_URL}/${thumbR2Path}`;
 
-      console.log(`  封面图同步完成: cover.${coverExt} + cover-thumb.webp (${(thumbBuffer.byteLength / 1024).toFixed(1)}KB)`);
+      console.log(`  封面图同步完成: cover.${coverExt} + cover-thumb.webp (${(thumbData.byteLength / 1024).toFixed(1)}KB)`);
     } catch (err) {
       console.error(`  封面图同步失败（不影响文章）:`, err);
     }

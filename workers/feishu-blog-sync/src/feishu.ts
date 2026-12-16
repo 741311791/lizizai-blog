@@ -53,7 +53,7 @@ export class FeishuClient {
       throw new Error(`Failed to get token: ${data.msg}`);
     }
 
-    this.token = data.tenant_access_token;
+    this.token = data.tenant_access_token as string;
     this.tokenExpiry = Date.now() + (data.expire - 300) * 1000;
     return this.token;
   }
