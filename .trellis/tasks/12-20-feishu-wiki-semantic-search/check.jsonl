@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/workers/feishu-sync-incremental.md", "reason": "检查项：wiki 增量判断侧/写入侧口径一致（同用节点列表 objEditTime）、wiki.json 中途快照、超时告警条件未被改动"}
+{"file": ".trellis/tasks/12-20-feishu-wiki-semantic-search/research-feishu-wiki-and-vectorize.md", "reason": "检查项：实际调用的 API 路径/scope/频控（wiki nodes 100QPM、raw_content 5QPS）与调研规格一致；向量维度 512；凭证只在 Actions/wrangler secrets"}
