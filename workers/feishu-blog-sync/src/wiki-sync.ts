@@ -168,13 +168,15 @@ export function assignSlugs(
 export async function collectWikiTree(
   client: FeishuClient,
   spaceId: string,
-): Promise<Array<WikiNode & { path: string[] }>> {
-  const result: Array<WikiNode & { path: string[] }> = [];
+): Promise<Array<WikiNode & { path: string[]; objEditTimeIso: string }>> {
+  const result: Array<WikiNode & { path: string[]; objEditTimeIso: string }> = [];
 
   async function walk(parentNodeToken: string | undefined, path: string[]): Promise<void> {
     const nodes = await client.listWikiNodes(spaceId, parentNodeToken);
     for (const node of nodes) {
-      result.push({ ...node, path });
+      // 原始秒级字符串在此一次性转 ISO：下游（delta 比较、checkpoint 落盘）统一用 ISO，
+      // 避免 new Date("1775987351") 这类非 ISO 数字串被 V8 解析成 NaN 的隐患
+      result.push({ ...node, path, objEditTimeIso: msToIso(node.obj_edit_time) });
       if (node.has_child) {
         await walk(node.node_token, [...path, node.title]);
       }
@@ -198,7 +200,7 @@ export async function collectWikiTree(
  * 纯函数，便于单元测试
  */
 export function computeWikiDelta(
-  tree: Array<WikiNode & { path: string[] }>,
+  tree: Array<WikiNode & { path: string[]; objEditTimeIso: string }>,
   existing: Map<string, WikiNodeMeta>,
   forceSync = false,
   only: string[] = [],
@@ -221,7 +223,7 @@ export function computeWikiDelta(
     }
     const cached = existing.get(node.node_token);
     const forced = forceSync || isForcedTarget(node.title, only);
-    const changed = !cached || isoToMs(node.obj_edit_time) > isoToMs(cached.checkpoint);
+    const changed = !cached || isoToMs(node.objEditTimeIso) > isoToMs(cached.checkpoint);
     if (forced || changed) upserts.push(node);
     else unchanged.push(node);
   }
@@ -382,7 +384,7 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
   let synced = 0, skipped = 0;
 
   for (const node of tree) {
-    const objEditTime = msToIso(node.obj_edit_time);
+    const objEditTime = node.objEditTimeIso;
     try {
       if (node.obj_type !== 'docx') {
         // 非 docx：仅进导航树，不拉正文

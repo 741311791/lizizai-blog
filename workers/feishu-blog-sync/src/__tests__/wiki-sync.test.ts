@@ -50,7 +50,7 @@ function treeNode(
   title: string,
   objEditTime: string,
   opts: { objType?: string; hasChild?: boolean } = {},
-): WikiNode & { path: string[] } {
+): WikiNode & { path: string[]; objEditTimeIso: string } {
   return {
     node_token: nodeToken,
     obj_token: `obj-${nodeToken}`,
@@ -60,6 +60,7 @@ function treeNode(
     has_child: opts.hasChild || false,
     obj_edit_time: objEditTime,
     obj_create_time: objEditTime,
+    objEditTimeIso: msToIso(objEditTime),
     node_type: 'origin',
     path: [],
   };
@@ -129,6 +130,16 @@ async function main() {
   }
 
   console.log('\n── 测试: computeWikiDelta() objEditTime vs checkpoint 增量判断 ──\n');
+
+  // 6-0. 真实 API 场景回归：旧版 bug 写入的 1970 基准 checkpoint，遇正确秒→ISO 的节点必须判需同步（自愈）
+  {
+    const legacyCached = new Map<string, WikiNodeMeta>([
+      ['legacy', { ...meta('legacy', '首页', '1970-01-21T13:19:47.351Z'), objEditTime: '1970-01-21T13:19:47.351Z' }],
+    ]);
+    const legacyTree = [{ ...treeNode('legacy', '首页', '1775987351'), path: [] as string[] }];
+    const legacyDelta = computeWikiDelta(legacyTree, legacyCached);
+    assert(legacyDelta.upserts.length === 1, `6-0. 旧基准 checkpoint 自愈为需同步，实测 ${JSON.stringify(legacyDelta)}`);
+  }
 
   const tree = [
     treeNode('a', '文档A', '2000'),                    // 编辑晚于 checkpoint → 需同步
