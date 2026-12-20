@@ -80,6 +80,18 @@ jobs:
         run: npx tsx src/cli.ts ${{ inputs.force_sync && '--force' || '' }} ${{ inputs.wiki_only && '--wiki-only' || '' }} ${SYNC_ONLY:+--only "$SYNC_ONLY"}
         working-directory: workers/feishu-blog-sync
 
+      - name: Wiki 向量 reindex（消费 delta → embed + Vectorize）
+        # 同步器把本轮变更写成 R2 的 blog-data/wiki-vector-delta.json，worker 端点消费它完成
+        # embedding 与 Vectorize upsert/deletes；成功后 worker 删除 delta。
+        # 不设 if 门：默认 success() 门下同步失败/被杀时本步跳过，落盘的累积 delta
+        # 留待下一轮成功运行消费（worker 幂等，upsert 重做无害）。
+        # curl -sf 在 HTTP 非 2xx / 连接失败时 exit 非零，由下方通知步骤（failure() || cancelled()）告警
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        # 块标量：值里 "X-Sync-Token: ..." 含冒号+空格，单行 plain scalar 会被 YAML 拆成映射（js-yaml 实测报错）
+        run: |
+          curl -sfS --max-time 120 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN"
+
       - name: 刷新前端缓存（ISR 按需 revalidate）
         # 同步成功后通知 Vercel 清除 ISR 与数据缓存，新文章秒级可见；
         # 失败不阻塞：缓存最终会在 ISR revalidate 周期内自然过期

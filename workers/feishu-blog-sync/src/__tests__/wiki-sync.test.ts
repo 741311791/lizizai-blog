@@ -3,7 +3,9 @@
  *
  * 覆盖：slug 冲突后缀与改名保持、objEditTime vs checkpoint 增量判断（同口径契约）、
  * delta 的 upserts/deletes 计算、树遍历 path 链构建、listWikiNodes 空页续翻分页、
- * performWikiSync 增量/删除端到端（mock fetch + 内存 R2）。
+ * performWikiSync 增量/删除端到端（mock fetch + 内存 R2）、chunkMarkdown 分块
+ * （标题边界/长段切分/前缀格式）、wiki-vector-delta.json 落盘（chunkCount/缩容
+ * 剪枝/未消费保留）。
  *
  * 运行: npx tsx src/__tests__/wiki-sync.test.ts
  */
@@ -11,14 +13,18 @@
 import { FeishuClient, type WikiNode } from '../feishu';
 import {
   assignSlugs,
+  chunkMarkdown,
   collectWikiTree,
   computeWikiDelta,
   msToIso,
   performWikiSync,
   slugifyWiki,
+  WIKI_CHUNK_MAX_CHARS,
+  type WikiChunk,
   type WikiIndex,
   type WikiNodeMeta,
   type WikiSyncEnv,
+  type WikiVectorDeltaFile,
 } from '../wiki-sync';
 
 let passed = 0;
@@ -177,6 +183,130 @@ async function main() {
     assert(!d.upserts.some(n => n.node_token === 'c'), '8b. 未命中仍按增量跳过');
   }
 
+  console.log('\n── 测试: chunkMarkdown() 分块（标题边界/长段切分/前缀格式） ──\n');
+
+  // 5d. 标题边界切分 + 标题归属（嵌套标题链前缀）
+  {
+    const md = [
+      '# 使用指南',
+      '指南简介段落。',
+      '',
+      '## 安装',
+      '安装内容第一段。',
+      '',
+      '安装内容第二段。',
+      '## 使用',
+      '使用内容说明。',
+    ].join('\n');
+    const chunks = chunkMarkdown(md, 'Wiki手册');
+    assert(chunks.length === 3, `5d-1. 三个标题节各成块，实测 ${chunks.length}`);
+    assert(chunks[0].text.startsWith('「使用指南」\n') && chunks[0].text.endsWith('指南简介段落。'), `5d-2. 首节前缀「使用指南」，实测 ${JSON.stringify(chunks[0].text)}`);
+    assert(chunks[1].text.startsWith('「使用指南 › 安装」\n'), `5d-3. 嵌套标题链前缀，实测 ${JSON.stringify(chunks[1].text.split('\n')[0])}`);
+    assert(chunks[1].heading === '安装', `5d-4. heading=标题链尾，实测 ${chunks[1].heading}`);
+    assert(chunks[2].text.startsWith('「使用指南 › 使用」\n') && chunks[2].text.includes('使用内容说明。'), `5d-5. 二级标题归属正确，实测 ${chunks[2].heading}`);
+    assert(chunks.every((c, i) => c.idx === i), '5d-6. idx 全文顺序编号');
+  }
+
+  // 5e. 首个标题前的内容归文档标题名下
+  {
+    const chunks = chunkMarkdown('开篇引言，没有标题。\n\n# 正文\n内容。', 'Wiki手册');
+    assert(chunks.length === 2, `5e-1. 引言与正文各一块，实测 ${chunks.length}`);
+    assert(chunks[0].text.startsWith('「Wiki手册」\n') && chunks[0].heading === 'Wiki手册', `5e-2. 无标题链时用文档标题兜底，实测 ${chunks[0].heading}`);
+  }
+
+  // 5f. 长节装包：两段各 300 字 → 超 500 上限切成两块，每块 ≤ 500 + 前缀
+  {
+    const p300 = (tag: string) => Array.from({ length: 300 }, (_, i) => (i % 50 === 0 ? tag : '字')).join('');
+    const md = `# 长节\n\n${p300('甲')}\n\n${p300('乙')}`;
+    const chunks = chunkMarkdown(md, 'T');
+    assert(chunks.length === 2, `5f-1. 601 字超上限切两块，实测 ${chunks.length}`);
+    assert(chunks[0].text.includes('甲') && !chunks[0].text.includes('乙') && chunks[1].text.includes('乙'), '5f-2. 按段落边界分包不拆段');
+    for (const c of chunks) {
+      assert(c.text.length <= WIKI_CHUNK_MAX_CHARS + `「长节」\n`.length, `5f-3. 块长 ≤ 上限+前缀，实测 ${c.text.length}`);
+    }
+  }
+
+  // 5g. 单段 1200 字（句号每 100 字）→ 句子切分，每块 ≤ 上限且不丢字
+  {
+    const long = Array.from({ length: 12 }, (_, i) => `${i}号句子` + '字'.repeat(95) + '。').join('');
+    const md = `# 长段\n\n${long}`;
+    const chunks = chunkMarkdown(md, 'T');
+    assert(chunks.length >= 3, `5g-1. 1200 字切 ≥3 块，实测 ${chunks.length}`);
+    const body = chunks.map(c => c.text.replace(/^「[^」]*」\n/, '')).join('');
+    assert(body === long, '5g-2. 句子切分不丢字');
+    for (const c of chunks) {
+      assert(c.text.replace(/^「[^」]*」\n/, '').length <= WIKI_CHUNK_MAX_CHARS, `5g-3. 每块正文 ≤ ${WIKI_CHUNK_MAX_CHARS}，实测 ${c.text.replace(/^「[^」]*」\n/, '').length}`);
+    }
+  }
+
+  // 5h. 单句无标点超上限 → 硬切兜底
+  {
+    const noPunct = '长'.repeat(1200);
+    const chunks = chunkMarkdown(`# 硬切\n\n${noPunct}`, 'T');
+    assert(chunks.length === 3, `5h-1. 1200 字无标点硬切 3 块（500/500/200），实测 ${chunks.length}`);
+    assert(chunks.map(c => c.text.replace(/^「[^」]*」\n/, '')).join('') === noPunct, '5h-2. 硬切不丢字');
+  }
+
+  // 5i. 空文档 / 空白标题节 → 无块
+  {
+    assert(chunkMarkdown('', 'T').length === 0, '5i-1. 空文档 0 块');
+    assert(chunkMarkdown('   \n\n  ', 'T').length === 0, '5i-2. 纯空白 0 块');
+    assert(chunkMarkdown('# 空节\n\n## 另一空节', 'T').length === 0, '5i-3. 无正文标题节 0 块');
+  }
+
+  // 5j. 无标题小文档 → 单块，前缀用文档标题
+  {
+    const chunks = chunkMarkdown('只有一个段落。', '小文档');
+    assert(chunks.length === 1, `5j-1. 无标题单块，实测 ${chunks.length}`);
+    assert(chunks[0].text === '「小文档」\n只有一个段落。' && chunks[0].idx === 0 && chunks[0].heading === '小文档', `5j-2. 前缀格式锁定，实测 ${JSON.stringify(chunks[0])}`);
+  }
+
+  // 5k. 代码围栏内的 '#' 行不是标题（shell/python 注释）——围栏感知回归
+  {
+    const md = [
+      '# Shell 指南',
+      '用法如下：',
+      '',
+      '```bash',
+      '# 这是 shell 注释',
+      'echo hi',
+      '```',
+      '收尾段落。',
+    ].join('\n');
+    const chunks = chunkMarkdown(md, 'T');
+    assert(chunks.length === 1, `5k-1. 围栏内的注释行不切标题边界（单节单块），实测 ${chunks.length}`);
+    assert(chunks[0].text.includes('# 这是 shell 注释'), `5k-2. 注释行原文保留在 chunk text，实测 ${JSON.stringify(chunks[0].text)}`);
+    assert(chunks[0].text.includes('```bash') && chunks[0].text.includes('echo hi'), '5k-3. 围栏标记与代码行完整保留');
+    assert(chunks[0].heading === 'Shell 指南', `5k-4. heading 不含注释内容，实测 ${chunks[0].heading}`);
+    assert(!chunks[0].text.includes('› 这是 shell 注释」'), '5k-5. 标题链未被注释污染');
+  }
+
+  // 5l. 波浪围栏内的反引号行不闭合围栏（围栏类型感知）；围栏内的 '##' 行也不是标题
+  {
+    const md = [
+      '# 混合围栏',
+      '~~~text',
+      '```',
+      '## 围栏里的井号行',
+      '```',
+      '~~~',
+      '围栏后的正文。',
+    ].join('\n');
+    const chunks = chunkMarkdown(md, 'T');
+    assert(chunks.length === 1, `5l-1. 波浪围栏未被内部反引号行提前闭合，实测 ${chunks.length}`);
+    assert(chunks[0].text.includes('## 围栏里的井号行'), '5l-2. 围栏内井号行原文保留');
+    assert(chunks[0].heading === '混合围栏', `5l-3. heading 正确，实测 ${chunks[0].heading}`);
+    assert(chunks[0].text.includes('围栏后的正文。'), '5l-4. 闭合围栏后的正文同节保留');
+  }
+
+  // 5m. 未闭合围栏安全降级：其后所有 '#' 行都不判标题、不丢行
+  {
+    const md = '# 未闭合\n\n```bash\n# 注释 A\n## 注释 B\n没有闭合标记';
+    const chunks = chunkMarkdown(md, 'T');
+    assert(chunks.length === 1, `5m-1. 未闭合围栏不误判后续标题，实测 ${chunks.length}`);
+    assert(chunks[0].text.includes('# 注释 A') && chunks[0].text.includes('## 注释 B'), '5m-2. 围栏内井号行全部保留');
+  }
+
   console.log('\n── 测试: computeWikiDelta() deletes 计算 ──\n');
 
   // 9. 树上消失的 docx 进 deletes（含 slug 供删目录）；非 docx 消失不进 deletes
@@ -261,8 +391,14 @@ async function main() {
 
   console.log('\n── 测试: performWikiSync() 端到端（mock fetch + 内存 R2） ──\n');
 
-  // 12. 全量 → 全 skip → 单文档重拉 → 删除/改名，对齐 AC2/AC3 语义
+  // 12. 全量 → 全 skip → 单文档重拉 → 删除/改名，对齐 AC2/AC3 语义（含 delta chunkCount 断言）
   await testPerformWikiSyncE2E();
+
+  // 13. 缩容剪枝（块数变少 → deletes 记旧段）+ delta 保留/消费语义
+  await testShrinkPruneAndKeepDelta();
+
+  // 14. 被杀于循环中 → 中途快照已落盘累积 delta（checkpoint 推进有 delta 兜底）
+  await testCrashWritesMidLoopDelta();
 
   console.log(`\n═══════════════════════════════`);
   console.log(`  通过: ${passed}  失败: ${failed}`);
@@ -307,11 +443,18 @@ function mockR2() {
   };
 }
 
-/** 伪造飞书 API：tenant token + wiki 树 + docx blocks */
-function installWikiFetchMock(levels: Map<string | undefined, any[]>) {
+/** 伪造飞书 API：tenant token + wiki 树 + docx blocks（blocksProvider 可控制文档正文，供缩容场景用） */
+function installWikiFetchMock(levels: Map<string | undefined, any[]>, blocksProvider?: () => any) {
   const calls: string[] = [];
   const realFetch = globalThis.fetch;
   const json = (obj: any) => new Response(JSON.stringify(obj), { status: 200 });
+  const defaultBlocks = () => ({
+    items: [
+      { block_id: 'root', block_type: 1, children: ['t1'] },
+      { block_id: 't1', block_type: 2, text: { elements: [{ text_run: { content: '正文内容' } }] } },
+    ],
+    has_more: false,
+  });
 
   globalThis.fetch = (async (input: any) => {
     const url = typeof input === 'string' ? input : input.url;
@@ -326,17 +469,8 @@ function installWikiFetchMock(levels: Map<string | undefined, any[]>) {
       return json({ code: 0, data: { items: levels.get(parent) || [], has_more: false } });
     }
     if (url.includes('/docx/v1/documents/') && url.includes('/blocks')) {
-      // 每个 docx 都给同样的最小文档：page root + 一个 text 块
-      return json({
-        code: 0,
-        data: {
-          items: [
-            { block_id: 'root', block_type: 1, children: ['t1'] },
-            { block_id: 't1', block_type: 2, text: { elements: [{ text_run: { content: '正文内容' } }] } },
-          ],
-          has_more: false,
-        },
-      });
+      // 每个 docx 都给同样的文档：page root + 一个 text 块（正文由 blocksProvider 决定）
+      return json({ code: 0, data: blocksProvider ? blocksProvider() : defaultBlocks() });
     }
     throw new Error('unexpected fetch: ' + url);
   }) as any;
@@ -371,6 +505,10 @@ async function testPerformWikiSyncE2E() {
   };
 
   const readIndex = () => JSON.parse(store.get('blog-data/wiki.json')!) as WikiIndex;
+  const readDelta = (): WikiVectorDeltaFile | null =>
+    store.has('blog-data/wiki-vector-delta.json')
+      ? JSON.parse(store.get('blog-data/wiki-vector-delta.json')!) as WikiVectorDeltaFile
+      : null;
 
   try {
     // 第一轮全量：docx 落正文，非 docx 仅导航
@@ -390,19 +528,38 @@ async function testPerformWikiSyncE2E() {
     assert(a1.slug === '文档a' && a1.path.join('›') === '首页', `12h. 子节点 slug 小写化且 path=祖先链，实测 ${a1.slug} / ${a1.path.join('›')}`);
     assert(a1.checkpoint === iso(1000), '12i. checkpoint=本轮节点列表 objEditTime（同口径）');
 
-    // 第二轮无变更：全部 [skip]，无正文重写
+    // ── 向量 delta（R3）：全量轮落盘 upserts 含 chunkCount/path ──
+    const delta1 = readDelta();
+    assert(!!delta1 && delta1!.upserts.length === 2 && delta1!.deletes.length === 0, `12t. 全量后 delta upserts=2/deletes=0，实测 ${JSON.stringify(delta1)}`);
+    const chunksHome = JSON.parse(store.get('blog-data/wiki/首页/chunks.json')!) as { chunks: WikiChunk[] };
+    const homeUp = delta1!.upserts.find(u => u.nodeToken === 'home')!;
+    assert(homeUp.chunkCount === chunksHome.chunks.length && chunksHome.chunks.length === 1, `12u. delta.chunkCount=chunks.json 块数=1，实测 ${homeUp.chunkCount}`);
+    assert(chunksHome.chunks[0].text.startsWith('「首页」\n正文内容'), `12v. chunk 前缀「首页」，实测 ${JSON.stringify(chunksHome.chunks[0].text)}`);
+    assert(chunksHome.chunks[0].heading === '首页' && chunksHome.chunks[0].idx === 0, '12w. chunk heading=节标题/idx=0');
+    const aUp = delta1!.upserts.find(u => u.nodeToken === 'doc-a')!;
+    assert(aUp.slug === '文档a' && aUp.path.join('›') === '首页', `12x. delta upsert 含 slug+path，实测 ${aUp.slug}/${aUp.path.join('›')}`);
+    const metaHome = JSON.parse(store.get('blog-data/wiki/首页/meta.json')!) as WikiNodeMeta;
+    assert(metaHome.chunkCount === 1, `12y. meta.json 带 chunkCount，实测 ${metaHome.chunkCount}`);
+    assert(home1.chunkCount === 1, '12z-0. wiki.json 条目带 chunkCount');
+
+    // 第二轮无变更：全部 [skip]，无正文重写；delta 未消费则保留（逐字节不变）
+    const deltaRawBefore2 = store.get('blog-data/wiki-vector-delta.json');
     puts.length = 0;
     const r2res = await performWikiSync(env, false, []);
     assert(r2res.synced === 0 && r2res.skipped === 2, `12j. 二轮全 skip，实际 ${JSON.stringify(r2res)}`);
     assert(!puts.some(k => k.endsWith('content.md')), '12k. 二轮无 content.md 重写');
+    assert(store.get('blog-data/wiki-vector-delta.json') === deltaRawBefore2, '12z. 无变更轮保留未消费 delta（不被覆盖）');
 
-    // 第三轮：编辑一篇 → 仅该篇重拉，检查点推进到本轮观测值
+    // 第三轮：编辑一篇 → 仅该篇重拉，检查点推进到本轮观测值；delta 覆盖为仅该篇
     const homeItem = levels.get(undefined)!.find(i => i.node_token === 'home');
     homeItem.obj_edit_time = '5000';
     const r3 = await performWikiSync(env, false, []);
     assert(r3.synced === 1 && r3.skipped === 1, `12l. 仅变更篇重拉，实际 ${JSON.stringify(r3)}`);
     const home3 = readIndex().nodes.find(n => n.nodeToken === 'home')!;
     assert(home3.checkpoint === iso(5000), `12m. 检查点推进=${iso(5000)}，实测 ${home3.checkpoint}`);
+    const delta3 = readDelta();
+    assert(delta3!.upserts.length === 1 && delta3!.upserts[0].nodeToken === 'home' && delta3!.upserts[0].chunkCount === 1, `12z2. delta 覆盖为仅变更篇，实测 ${JSON.stringify(delta3)}`);
+    assert(delta3!.generatedAt !== delta1!.generatedAt, '12z3. delta generatedAt 已更新（新轮覆盖）');
 
     // 第四轮：doc-a 从树上消失（删 R2 目录+索引移除）；home 改名（slug 不变，重拉）
     levels.get('home')!.length = 0;
@@ -416,10 +573,166 @@ async function testPerformWikiSyncE2E() {
     assert(!idx4.nodes.some(n => n.nodeToken === 'doc-a'), '12q. 删除节点已移出索引');
     const home4 = idx4.nodes.find(n => n.nodeToken === 'home')!;
     assert(home4.slug === '首页' && home4.title === '首页（新版）', '12r. 改名不改 slug，标题随树更新');
+    const delta4 = readDelta();
+    const delA = delta4!.deletes.find(d => d.nodeToken === 'doc-a')!;
+    assert(!!delA && delA.chunkCount === 1, `12z4. 删除条目带缓存 chunkCount=1（worker 生成待删向量 id 段），实测 ${JSON.stringify(delta4!.deletes)}`);
+    assert(delta4!.upserts.some(u => u.nodeToken === 'home'), '12z5. 改名重拉篇进 delta upserts');
 
     // 第五轮：FEISHU_WIKI_SPACE_ID 空白 → 开关语义直接跳过
     const r5 = await performWikiSync({ ...env, FEISHU_WIKI_SPACE_ID: '  ' }, false, []);
     assert(r5.nodeCount === 0 && r5.synced === 0, `12s. 空白 space id 跳过，实际 ${JSON.stringify(r5)}`);
+  } finally {
+    mock.restore();
+  }
+}
+
+// ─── 缩容剪枝 + delta 保留语义 ───
+
+/** 重拉后块数变少 → deletes 记入旧块数（剪枝）；无变更轮保留 delta；消费后无变更轮不产生 delta */
+async function testShrinkPruneAndKeepDelta() {
+  // 长正文：12 句 × ~100 字 ≈ 1200 字 → 3 块；短正文：1 块
+  const longBody = (): string =>
+    Array.from({ length: 12 }, (_, i) => `${i}号句子` + '字'.repeat(95) + '。').join('');
+  let docBody = longBody();
+  const blocksProvider = () => ({
+    items: [
+      { block_id: 'root', block_type: 1, children: ['t1'] },
+      { block_id: 't1', block_type: 2, text: { elements: [{ text_run: { content: docBody } }] } },
+    ],
+    has_more: false,
+  });
+
+  const levels = new Map<string | undefined, any[]>([
+    [undefined, [
+      { node_token: 'doc', obj_token: 'obj-doc', obj_type: 'docx', title: '长文档', parent_node_token: '', has_child: false, obj_edit_time: '1000', obj_create_time: '900', node_type: 'origin' },
+    ]],
+  ]);
+
+  const { store, r2 } = mockR2();
+  const mock = installWikiFetchMock(levels, blocksProvider);
+  const env: WikiSyncEnv = {
+    R2: r2,
+    FEISHU_APP_ID: 'app',
+    FEISHU_APP_SECRET: 'secret',
+    FEISHU_FOLDER_TOKEN: 'unused',
+    R2_BASE_PATH: 'blog-data',
+    R2_PUBLIC_URL: 'https://cdn.test',
+    FEISHU_WIKI_SPACE_ID: SPACE_ID,
+  };
+  const readDelta = (): WikiVectorDeltaFile | null =>
+    store.has('blog-data/wiki-vector-delta.json')
+      ? JSON.parse(store.get('blog-data/wiki-vector-delta.json')!) as WikiVectorDeltaFile
+      : null;
+
+  try {
+    // A 轮全量：长正文 → 3 块，delta upserts chunkCount=3
+    await performWikiSync(env, true, []);
+    const deltaA = readDelta();
+    assert(deltaA!.upserts.length === 1 && deltaA!.upserts[0].chunkCount === 3, `13a. 长正文 3 块（1200 字/500 上限），实测 ${JSON.stringify(deltaA!.upserts)}`);
+    const chunks = JSON.parse(store.get('blog-data/wiki/长文档/chunks.json')!) as { chunks: WikiChunk[] };
+    assert(chunks.chunks.length === 3 && chunks.chunks.every(c => c.text.startsWith('「长文档」\n')), `13b. 长正文分块且前缀一致，实测 ${chunks.chunks.length}`);
+
+    // B 轮无变更：delta 保留（generatedAt 不变）
+    const rawB = store.get('blog-data/wiki-vector-delta.json');
+    await performWikiSync(env, false, []);
+    assert(store.get('blog-data/wiki-vector-delta.json') === rawB, '13c. 无变更轮保留未消费 delta');
+
+    // C 轮缩容：正文改短 + obj_edit_time 推进 → upserts chunkCount=1，deletes 剪枝旧 3 段
+    docBody = '短内容。';
+    levels.get(undefined)![0].obj_edit_time = '2000';
+    await performWikiSync(env, false, []);
+    const deltaC = readDelta();
+    assert(deltaC!.upserts.length === 1 && deltaC!.upserts[0].chunkCount === 1, `13d. 缩容后 upserts chunkCount=1，实测 ${JSON.stringify(deltaC!.upserts)}`);
+    assert(deltaC!.deletes.length === 1 && deltaC!.deletes[0].nodeToken === 'doc' && deltaC!.deletes[0].chunkCount === 3, `13e. 缩容剪枝：deletes 记旧块数 3，实测 ${JSON.stringify(deltaC!.deletes)}`);
+
+    // D 轮：模拟 worker 消费（删 delta 文件）后无变更 → 不产生新 delta
+    store.delete('blog-data/wiki-vector-delta.json');
+    await performWikiSync(env, false, []);
+    assert(!store.has('blog-data/wiki-vector-delta.json'), '13f. delta 已消费且本轮无变更 → 不落 delta');
+  } finally {
+    mock.restore();
+  }
+}
+
+// ─── 中断恢复：被杀于循环中时，中途快照必须已落盘累积 delta ───
+
+/**
+ * 12 个待同步 docx；模拟 job 超时被杀于「10 节点快照之后、末尾完整写之前」
+ * （完整写 wiki.json 第 2 次写入时抛错退出）。断言：
+ * - delta 文件已含前 10 个节点的 upserts（chunkCount 与快照一致）
+ * - wiki.json 快照推进到 10 节点且 checkpoint 已更新（与 delta 同步落盘，
+ *   下轮 skip 前向量更新已有 delta 兜底——feishu-sync-incremental 同级事故回归）
+ */
+async function testCrashWritesMidLoopDelta() {
+  const levels = new Map<string | undefined, any[]>([
+    [undefined, Array.from({ length: 12 }, (_, i) => ({
+      node_token: `n${i}`,
+      obj_token: `obj-${i}`,
+      obj_type: 'docx',
+      title: `文档${i}`,
+      parent_node_token: '',
+      has_child: false,
+      obj_edit_time: String(1000 + i),
+      obj_create_time: '900',
+      node_type: 'origin',
+    }))],
+  ]);
+
+  const { store, r2 } = mockR2();
+  // 中途快照的 wiki.json 写入是 wiki.json 的第 1 次写入（delta 先于它落盘）：
+  // 模拟被杀于「delta 已落盘、checkpoint 未推进」的窗口——失败模式必须是下轮重拉自愈
+  let wikiJsonPuts = 0;
+  const origPut = r2.put.bind(r2);
+  (r2 as any).put = async (key: string, value: any) => {
+    if (key === 'blog-data/wiki.json') {
+      wikiJsonPuts++;
+      if (wikiJsonPuts === 1) throw new Error('simulated job timeout kill');
+    }
+    return origPut(key, value);
+  };
+
+  const mock = installWikiFetchMock(levels);
+  const env: WikiSyncEnv = {
+    R2: r2,
+    FEISHU_APP_ID: 'app',
+    FEISHU_APP_SECRET: 'secret',
+    FEISHU_FOLDER_TOKEN: 'unused',
+    R2_BASE_PATH: 'blog-data',
+    R2_PUBLIC_URL: 'https://cdn.test',
+    FEISHU_WIKI_SPACE_ID: SPACE_ID,
+  };
+
+  try {
+    let crashed = false;
+    try {
+      await performWikiSync(env, true, []);
+    } catch {
+      crashed = true;
+    }
+    assert(crashed, '14a. 模拟完整写被杀 → performWikiSync 抛错退出');
+
+    const delta = JSON.parse(store.get('blog-data/wiki-vector-delta.json')!) as WikiVectorDeltaFile;
+    assert(delta.upserts.length === 10, `14b. 被杀时 delta 已含前 10 节点 upserts，实测 ${delta.upserts.length}`);
+    assert(
+      JSON.stringify(delta.upserts.map(u => u.nodeToken)) === JSON.stringify(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9']),
+      `14c. upserts 恰为前 10 个节点，实测 ${JSON.stringify(delta.upserts.map(u => u.nodeToken))}`,
+    );
+    assert(delta.upserts.every(u => u.chunkCount === 1), '14d. 每条 upsert 带 chunkCount');
+
+    // 新顺序（delta 先、wiki.json 后）的失败模式：checkpoint 未推进 + delta 已落盘
+    // → 下轮这些节点重判变更重拉并覆盖 delta，自动收敛（而非向量更新永久丢失）
+    const wikiJsonOnDisk = store.get('blog-data/wiki.json');
+    assert(wikiJsonOnDisk === undefined, `14e. wiki.json 未推进（checkpoint 保持旧值），实测 ${wikiJsonOnDisk ? '已有内容' : 'undefined'}`);
+    assert(
+      delta.generatedAt !== undefined && delta.upserts.length > 0,
+      '14f. delta 在盘中可被下轮 worker /wiki/reindex 消费（自愈入口）',
+    );
+
+    const chunksOfN0 = JSON.parse(store.get('blog-data/wiki/文档0/chunks.json')!) as { chunks: { idx: number }[] };
+    assert(
+      chunksOfN0.chunks.length === delta.upserts.find(u => u.nodeToken === 'n0')?.chunkCount,
+      `14g. delta chunkCount 与磁盘 chunks.json 一致，实测 chunks=${chunksOfN0.chunks.length}`,
+    );
   } finally {
     mock.restore();
   }

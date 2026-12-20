@@ -5,9 +5,12 @@
  * - /health  健康检查
  * - /status  同步状态（读取 R2 中的 articles.json）
  * - /debug/feishu  调试飞书文件夹结构
+ * - /wiki/reindex  消费 wiki-vector-delta.json → embed + Vectorize（SYNC_TOKEN，POST）
+ * - /debug/wiki    wiki 索引/分块/向量计数核对（SYNC_TOKEN，GET）
  */
 
 import { type SyncEnv, type R2Bucket } from './sync';
+import { type AiBinding, type VectorizeBinding } from './wiki-vector';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -23,6 +26,9 @@ export interface Env {
   R2_BASE_PATH: string;
   R2_PUBLIC_URL: string;
   SYNC_TOKEN: string;
+  // wiki 向量管线（Phase 2）：wrangler.toml [ai] / [vectorize] binding
+  AI: AiBinding;
+  VECTORIZE: VectorizeBinding;
 }
 
 export default {
@@ -55,6 +61,72 @@ export default {
       const items = await client.listFiles(folderToken);
 
       return new Response(JSON.stringify({ folderToken, items }, null, 2), {
+        status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      });
+    }
+
+    // wiki 向量 reindex（Phase 2，R3）：消费 Actions 落盘的 wiki-vector-delta.json
+    // → bge-m3 批量 embed → Vectorize upsert/deleteByIds。SYNC_TOKEN 鉴权方式照抄 /debug/feishu
+    if (url.pathname === '/wiki/reindex' && request.method === 'POST') {
+      const token = request.headers.get('X-Sync-Token') || url.searchParams.get('token');
+      if (token !== env.SYNC_TOKEN) {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+        });
+      }
+
+      const { reindexWikiVectors } = await import('./wiki-vector');
+      const result = await reindexWikiVectors(env);
+      return new Response(JSON.stringify(result), {
+        // 部分失败（ok:false）保留 delta 待下轮重试，用 500 让调用方（Actions 日志/手动 curl）可见
+        status: result.ok ? 200 : 500,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      });
+    }
+
+    // wiki 计数核对（AC4）：wiki.json 节点数 / 分块总数 / Vectorize 向量数应一致
+    if (url.pathname === '/debug/wiki' && request.method === 'GET') {
+      const token = request.headers.get('X-Sync-Token') || url.searchParams.get('token');
+      if (token !== env.SYNC_TOKEN) {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+        });
+      }
+
+      let indexNodes = 0;
+      let chunkTotal = 0;
+      try {
+        const obj = await env.R2.get(`${env.R2_BASE_PATH || 'blog-data'}/wiki.json`);
+        if (obj) {
+          // chunkTotal 取 wiki.json 条目的 chunkCount（Phase 2 起索引条目带块数），
+          // 无需逐个读 meta.json——取舍：索引可能落后单页 meta 一行（同轮先写 meta 后写索引），
+          // 但核对总在同步完成后进行；读单文件比逐节点读快且稳
+          const index = JSON.parse(new TextDecoder().decode(await obj.arrayBuffer())) as { nodes?: Array<{ chunkCount?: number }> };
+          indexNodes = index.nodes?.length ?? 0;
+          chunkTotal = (index.nodes ?? []).reduce((sum, n) => sum + (n.chunkCount || 0), 0);
+        }
+      } catch (err) {
+        return new Response(JSON.stringify({ error: `wiki.json 读取失败: ${String(err)}` }), {
+          status: 500, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+        });
+      }
+
+      // describe 失败不拖垮整个 debug 响应（本地 wrangler dev 无 binding 等场景）
+      let vectorCount: number | null = null;
+      let vectorError: string | undefined;
+      try {
+        const info = await env.VECTORIZE.describe();
+        vectorCount = info.vectorsCount;
+      } catch (err) {
+        vectorError = String(err);
+      }
+
+      return new Response(JSON.stringify({
+        indexNodes,
+        chunkTotal,
+        vectorCount,
+        ...(vectorError ? { vectorError } : {}),
+      }, null, 2), {
         status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders },
       });
     }

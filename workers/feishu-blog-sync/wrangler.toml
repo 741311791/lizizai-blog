@@ -13,6 +13,17 @@ routes = [
 binding = "R2"
 bucket_name = "lizizai-blog"
 
+# Workers AI + Vectorize（wiki 语义检索管线，2026-12 Phase 2）
+# embed（@cf/baai/bge-m3，1024 维）与向量库（lizizai-wiki，1024d/cosine）均走 binding，无新增 secret
+# 注意 vectorize 是数组表头（[[vectorize]]）而非 [vectorize]——design.md §6 草图有误，
+# wrangler 3.x/4.x 实测均要求 array（deploy --dry-run 两个大版本已验证）
+[ai]
+binding = "AI"
+
+[[vectorize]]
+binding = "VECTORIZE"
+index_name = "lizizai-wiki"
+
 # 同步已迁移到 GitHub Actions，CRON 触发器不再需要
 # [triggers]
 # crons = ["0 1 * * *"]

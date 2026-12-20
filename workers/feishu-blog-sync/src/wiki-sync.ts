@@ -10,6 +10,10 @@
  * .trellis/spec/workers/feishu-sync-incremental.md：判断与写入同用本轮节点列表的
  * obj_edit_time（唯一列表口径，结构上无第二种口径）；wiki.json 每 10 个节点中途
  * 快照落盘（中断恢复，对齐 performSync 行为）。
+ *
+ * 向量化分工（R3）：本文件在 Actions 侧负责分块（chunks.json）与变更清单落盘
+ * （wiki-vector-delta.json）；embed 与 Vectorize 由 worker 消费 delta 完成
+ * （worker 侧见 src/wiki-vector.ts）。
  */
 
 import { FeishuClient, type WikiNode } from './feishu';
@@ -29,6 +33,7 @@ export interface WikiNodeMeta {
   hasChild: boolean;
   objEditTime: string; // ISO，本轮节点列表观测到的编辑时间
   checkpoint: string;  // 上次同步时的 objEditTime（增量高水位）
+  chunkCount?: number; // 正文分块数（Phase 2 向量化；Phase 1 旧索引条目可能缺失，读侧须 `|| 0` 兜底）
 }
 
 /** blog-data/wiki.json 顶层结构 */
@@ -47,11 +52,18 @@ export interface WikiSyncResult {
   deleted: number;   // 清理的已删除 docx 数
 }
 
-/** 本轮变更清单（向量化阶段的 wiki-vector-delta.json 在此之上追加，本期不落盘） */
+/** 本轮变更清单（performWikiSync 末尾转写为 wiki-vector-delta.json 供 worker reindex 消费） */
 export interface WikiDelta {
-  upserts: Array<WikiNode & { path: string[] }>;   // 需重拉正文的 docx
+  upserts: Array<WikiNode & { path: string[]; chunkCount?: number }>; // 需重拉正文的 docx（chunkCount 在同步成功后回填，失败即 undefined）
   unchanged: Array<WikiNode & { path: string[] }>; // 未变更 docx + 仅导航节点
   deletes: Array<{ nodeToken: string; slug: string; title: string }>; // 树上消失的 docx（待删 R2 目录）
+}
+
+/** wiki-vector-delta.json 文件契约（worker 侧消费逻辑见 src/wiki-vector.ts） */
+export interface WikiVectorDeltaFile {
+  generatedAt: string;
+  upserts: Array<{ nodeToken: string; slug: string; title: string; chunkCount: number; path: string[] }>;
+  deletes: Array<{ nodeToken: string; slug: string; title: string; chunkCount: number }>;
 }
 
 // ─── 工具函数 ───
@@ -159,6 +171,141 @@ export function assignSlugs(
   return result;
 }
 
+// ─── 正文分块（R3，纯函数） ───
+
+/** chunks.json 条目：worker reindex 的 embed 输入与向量 metadata 来源 */
+export interface WikiChunk {
+  idx: number;     // 全文顺序编号（向量 id 后缀 {nodeToken}#{idx}）
+  text: string;    // 「标题链」前缀 + 正文（embed 输入）
+  heading: string; // 所属节标题（标题链尾，无标题链时为文档标题）
+}
+
+const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+/** 代码围栏标记（CommonMark：≤3 空格缩进 + ≥3 个 ` 或 ~，可带信息串） */
+const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+
+/** 单块正文目标上限（字符串 length 口径，一个汉字即一个字符） */
+export const WIKI_CHUNK_MAX_CHARS = 500;
+
+/**
+ * Markdown 分块：标题边界优先（代码围栏内的 `#` 行不是标题——跟踪 ```/~~~ 围栏
+ * 开合，同类等长以上才闭合）→ 节内按空行分段、贪心装包 ≤maxChars → 超长段落按
+ * 句子边界（。！？；!?;）再切，单句仍超限按 maxChars 硬切。每块文本前缀
+ * 「{标题链}」（祖先节标题 › 当前节标题，" › " 连接）；首个标题前的内容与无标题
+ * 文档归文档标题名下。标题边界优先于目标字数——小节不跨标题合并。纯函数，便于单元测试
+ */
+export function chunkMarkdown(markdown: string, docTitle: string, maxChars = WIKI_CHUNK_MAX_CHARS): WikiChunk[] {
+  interface Section { chain: string[]; lines: string[] }
+  const sections: Section[] = [];
+  const stack: Array<{ level: number; title: string }> = [];
+  let current: Section = { chain: [docTitle || ''], lines: [] };
+  let fenceChar = ''; // 当前代码围栏字符（'' = 不在围栏内）
+  let fenceLen = 0;
+
+  for (const line of (markdown || '').split(/\r?\n/)) {
+    const fm = FENCE_RE.exec(line);
+    if (fenceChar) {
+      // 围栏内：仅同类、等长以上且无尾随内容（CommonMark 闭合规则）的标记才闭合；
+      // 其余行一律归入当前节正文，不进标题判断（shell/python 注释的 # 不是标题）
+      if (fm && fm[1][0] === fenceChar && fm[1].length >= fenceLen && fm[2].trim() === '') {
+        fenceChar = '';
+      }
+      current.lines.push(line);
+      continue;
+    }
+    if (fm) {
+      // 开栏行（含信息串如 ```bash）：归正文并记录围栏类型
+      fenceChar = fm[1][0];
+      fenceLen = fm[1].length;
+      current.lines.push(line);
+      continue;
+    }
+    const m = HEADING_RE.exec(line);
+    if (m) {
+      if (current.lines.some(l => l.trim())) sections.push(current);
+      const level = m[1].length;
+      while (stack.length > 0 && stack[stack.length - 1].level >= level) stack.pop();
+      stack.push({ level, title: m[2].trim() });
+      current = { chain: stack.map(s => s.title), lines: [] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  if (current.lines.some(l => l.trim())) sections.push(current);
+
+  const chunks: WikiChunk[] = [];
+  for (const section of sections) {
+    const blocks = packParagraphs(splitParagraphs(section.lines), maxChars);
+    const prefix = `「${section.chain.join(' › ')}」\n`;
+    for (const block of blocks) {
+      chunks.push({
+        idx: chunks.length,
+        text: prefix + block,
+        heading: section.chain[section.chain.length - 1],
+      });
+    }
+  }
+  return chunks;
+}
+
+/** 行数组 → 非空段落（空行分隔；段落内保留换行并 trim） */
+function splitParagraphs(lines: string[]): string[] {
+  const out: string[] = [];
+  let buf: string[] = [];
+  const flush = () => {
+    if (buf.length > 0) {
+      const text = buf.join('\n').trim();
+      if (text) out.push(text);
+      buf = [];
+    }
+  };
+  for (const line of lines) {
+    if (line.trim() === '') flush();
+    else buf.push(line);
+  }
+  flush();
+  return out;
+}
+
+/** 段落贪心装包 ≤maxChars（换行计 1 字符）；单段超限先落盘当前缓冲再按句子切 */
+function packParagraphs(paragraphs: string[], maxChars: number): string[] {
+  const blocks: string[] = [];
+  let buf = '';
+  for (const p of paragraphs) {
+    if (p.length > maxChars) {
+      if (buf) { blocks.push(buf); buf = ''; }
+      blocks.push(...splitLongText(p, maxChars));
+    } else if (buf && buf.length + 1 + p.length > maxChars) {
+      blocks.push(buf);
+      buf = p;
+    } else {
+      buf = buf ? `${buf}\n${p}` : p;
+    }
+  }
+  if (buf) blocks.push(buf);
+  return blocks;
+}
+
+/** 超长文本按句子边界贪心装包；单句仍超限按 maxChars 硬切（保证不丢字） */
+function splitLongText(text: string, maxChars: number): string[] {
+  const sentences = text.match(/[^。！？；!?;\n]+[。！？；!?;\n]?/g) ?? [text];
+  const out: string[] = [];
+  let buf = '';
+  for (const s of sentences) {
+    if (s.length > maxChars) {
+      if (buf) { out.push(buf); buf = ''; }
+      for (let i = 0; i < s.length; i += maxChars) out.push(s.slice(i, i + maxChars));
+    } else if (buf && buf.length + s.length > maxChars) {
+      out.push(buf);
+      buf = s;
+    } else {
+      buf += s;
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
 // ─── 全树遍历 ───
 
 /**
@@ -234,9 +381,10 @@ export function computeWikiDelta(
 // ─── 单节点正文同步 ───
 
 /**
- * 拉取 docx blocks → Markdown → 落盘 content.md / meta.json / images/。
+ * 拉取 docx blocks → Markdown → 落盘 content.md / chunks.json / meta.json / images/。
  * 转换与图片重试逻辑与文章管线（syncDocument）同构；目录前缀为 wiki/{slug}/。
- * 返回本轮写入的节点 meta（checkpoint = 本轮节点列表的 objEditTime，判断与写入同口径落盘）
+ * 返回本轮写入的节点 meta（checkpoint = 本轮节点列表的 objEditTime，判断与写入同口径落盘；
+ * chunkCount = 分块数，同步成功即有值——失败抛错不入索引）
  */
 async function syncWikiDocument(
   client: FeishuClient,
@@ -299,6 +447,12 @@ async function syncWikiDocument(
     httpMetadata: { contentType: 'text/markdown' },
   });
 
+  // 分块落盘（R3）：chunks.json 供 worker reindex 读出 embed；块数记入 meta/索引供对账与删除
+  const chunks = chunkMarkdown(finalMarkdown, node.title);
+  await env.R2.put(`${dir}/chunks.json`, JSON.stringify({ chunks }, null, 2), {
+    httpMetadata: { contentType: 'application/json' },
+  });
+
   const meta: WikiNodeMeta = {
     nodeToken: node.node_token,
     objToken: node.obj_token,
@@ -309,9 +463,10 @@ async function syncWikiDocument(
     hasChild: node.has_child,
     objEditTime: objEditTimeIso,
     checkpoint: objEditTimeIso, // 与判断同口径：checkpoint 记本轮列表观测值
+    chunkCount: chunks.length,
   };
 
-  // 单页 meta.json：wiki.json 条目超集（chunkCount 等由向量化阶段追加）
+  // 单页 meta.json：wiki.json 条目超集（含 chunkCount）
   await env.R2.put(`${dir}/meta.json`, JSON.stringify({ ...meta, syncedAt: new Date().toISOString() }, null, 2), {
     httpMetadata: { contentType: 'application/json' },
   });
@@ -362,6 +517,7 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
   // 4. delta 计算
   const delta = computeWikiDelta(tree, existingMap, forceSync, only);
   const upsertTokens = new Set(delta.upserts.map(n => n.node_token));
+  const deltaUpsertMap = new Map(delta.upserts.map(u => [u.node_token, u])); // 同步成功后回填 chunkCount
   console.log(`[wiki-sync] 需同步 ${delta.upserts.length}, 未变更 ${delta.unchanged.length}, 待删除 ${delta.deletes.length}`);
 
   // 5. 先删后写：树上消失的 docx 先清 R2 目录（list 前缀逐个 delete）。
@@ -377,6 +533,55 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
       console.error(`[wiki-sync] 删除失败 ${d.slug}:`, err);
     }
   }
+
+  // ─── 向量 delta 装配（中途快照与末尾完整写共用；定义在循环前以便快照调用） ───
+  const deltaKey = `${env.R2_BASE_PATH}/wiki-vector-delta.json`;
+  const cachedChunkCount = (token: string): number => existingMap.get(token)?.chunkCount ?? 0;
+  // 同步成功（chunkCount 已回填）的 upsert 条目；失败节点无 chunks.json，不入 delta
+  const deltaUpsertsNow = (): WikiVectorDeltaFile['upserts'] =>
+    delta.upserts
+      .filter(u => u.chunkCount !== undefined)
+      .map(u => ({
+        nodeToken: u.node_token,
+        slug: slugMap.get(u.node_token) || '',
+        title: u.title,
+        chunkCount: u.chunkCount!,
+        path: u.path,
+      }));
+  // 树上消失的文档：按缓存块数生成待删向量 id 段（无缓存视为从未向量化 → 0 个 id）
+  const structuralDeltaDeletes = (): WikiVectorDeltaFile['deletes'] =>
+    delta.deletes.map(d => ({ ...d, chunkCount: cachedChunkCount(d.nodeToken) }));
+  // 缩容剪枝：重拉后块数变少的文档，旧的高位 id 段成为孤儿向量，记入 deletes
+  // （worker 先删后插：先清旧段再插新段，幂等重试收敛）。
+  // 中途快照与末尾完整写共用：被杀于最后快照之后时剪枝条目已在盘中，AC4 不被破坏
+  const pruneDeltaDeletes = (): WikiVectorDeltaFile['deletes'] =>
+    delta.upserts
+      .filter(u => u.chunkCount !== undefined && u.chunkCount < cachedChunkCount(u.node_token))
+      .map(u => ({
+        nodeToken: u.node_token,
+        slug: slugMap.get(u.node_token) || '',
+        title: u.title,
+        chunkCount: existingMap.get(u.node_token)!.chunkCount!,
+      }));
+  // 旧 delta 是否未消费：中途快照与末尾完整写都会覆盖它，覆盖时日志提示（只读一次，循环外）
+  const oldDelta = await env.R2.get(deltaKey);
+  let deltaOverwriteWarned = false;
+  const putDeltaFile = async (
+    upserts: WikiVectorDeltaFile['upserts'],
+    deletes: WikiVectorDeltaFile['deletes'],
+    generatedAt: string,
+  ): Promise<void> => {
+    if (oldDelta && !deltaOverwriteWarned) {
+      deltaOverwriteWarned = true;
+      console.warn('[wiki-sync] 旧 wiki-vector-delta.json 未被 worker 消费，本轮将覆盖；旧 delta 中未被本轮包含的待处理条目将丢失（必要时 --force/--only 补拉）');
+    }
+    await env.R2.put(
+      deltaKey,
+      JSON.stringify({ generatedAt, upserts, deletes } satisfies WikiVectorDeltaFile, null, 2),
+      { httpMetadata: { contentType: 'application/json' } },
+    );
+    console.log(`[wiki-sync] 向量 delta 落盘: upserts=${upserts.length}, deletes=${deletes.length}`);
+  };
 
   // 6. 顺序处理每个节点，组装新索引
   const nodes: WikiNodeMeta[] = [];
@@ -400,7 +605,7 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
           checkpoint: objEditTime,
         });
       } else if (!upsertTokens.has(node.node_token)) {
-        // 未变更 docx：沿用 slug，标题/path 取本轮树值，检查点推进到本轮观测值
+        // 未变更 docx：沿用 slug 与缓存 chunkCount，标题/path 取本轮树值，检查点推进到本轮观测值
         console.log(`  [skip] ${node.title} (未修改)`);
         nodes.push({
           nodeToken: node.node_token,
@@ -412,12 +617,16 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
           hasChild: node.has_child,
           objEditTime,
           checkpoint: objEditTime,
+          chunkCount: existingMap.get(node.node_token)?.chunkCount,
         });
         skipped++;
       } else {
-        // 变更 docx：重拉正文
+        // 变更 docx：重拉正文；chunkCount 回填进 delta（失败抛错 → chunkCount 缺失 → 不进 delta.upserts）
         console.log(`  同步: ${node.title}`);
-        nodes.push(await syncWikiDocument(client, node, slugMap.get(node.node_token)!, env, objEditTime));
+        const syncedMeta = await syncWikiDocument(client, node, slugMap.get(node.node_token)!, env, objEditTime);
+        const deltaEntry = deltaUpsertMap.get(node.node_token);
+        if (deltaEntry) deltaEntry.chunkCount = syncedMeta.chunkCount;
+        nodes.push(syncedMeta);
         synced++;
       }
     } catch (err) {
@@ -426,8 +635,20 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
     }
 
     // 中断恢复：每 10 个节点中途快照（对齐 performSync 行为）。
-    // 运行中途被杀时已处理节点随索引落盘，结束时由下方完整写入覆盖
+    // delta 先于 wiki.json 落盘（顺序即恢复语义）：若被杀于两写之间，落盘状态为
+    // 「checkpoint 旧 + delta 新」→ 下轮这些节点重判变更重拉并覆盖 delta，自动收敛；
+    // 反序则会「checkpoint 新 + delta 缺」→ 已重拉文档的向量更新永久丢失
+    // （feishu-sync-incremental.md 同级事故）。剪枝条目随 delta 一并落盘，
+    // 被杀于最后快照之后也不会产生孤儿向量破坏 AC4
     if (nodes.length > 0 && nodes.length % 10 === 0) {
+      const midUpserts = deltaUpsertsNow();
+      const midDeletes: WikiVectorDeltaFile['deletes'] = [
+        ...structuralDeltaDeletes(),
+        ...pruneDeltaDeletes(),
+      ];
+      if (midUpserts.length > 0 || midDeletes.length > 0) {
+        await putDeltaFile(midUpserts, midDeletes, startedAt);
+      }
       await env.R2.put(
         `${env.R2_BASE_PATH}/wiki.json`,
         JSON.stringify({ spaceId, syncedAt: startedAt, nodes } satisfies WikiIndex, null, 2),
@@ -442,6 +663,21 @@ export async function performWikiSync(env: WikiSyncEnv, forceSync = false, only:
     JSON.stringify({ spaceId, syncedAt: new Date().toISOString(), nodes } satisfies WikiIndex, null, 2),
     { httpMetadata: { contentType: 'application/json' } },
   );
+
+  // 8. 向量 delta 完整落盘（R3，worker /wiki/reindex 消费）：含缩容剪枝条目。
+  //    每轮覆盖（worker 消费成功后删除）；本轮无变更且旧 delta 未消费时保留旧文件。
+  //    中途被杀时循环内快照已写入的累积 delta 保持原样，worker 仍可消费
+  const deltaUpserts = deltaUpsertsNow();
+  const deltaDeletes: WikiVectorDeltaFile['deletes'] = [
+    ...structuralDeltaDeletes(),
+    ...pruneDeltaDeletes(),
+  ];
+
+  if (deltaUpserts.length > 0 || deltaDeletes.length > 0) {
+    await putDeltaFile(deltaUpserts, deltaDeletes, new Date().toISOString());
+  } else if (oldDelta) {
+    console.log('[wiki-sync] 本轮无变更，保留未消费的 wiki-vector-delta.json 待 worker /wiki/reindex 处理');
+  }
 
   console.log(`[wiki-sync] 同步完成: ${nodes.length} 个节点 (同步: ${synced}, 跳过: ${skipped}, 删除: ${deleted})`);
 
