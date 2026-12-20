@@ -1,6 +1,7 @@
 {
   "nav": {
     "home": "Home",
+    "wiki": "Wiki",
     "ai": "AI",
     "human3": "HUMAN 3.0",
     "cognition": "Cognitive Upgrades",
@@ -276,6 +277,19 @@
   "aiNews": {
     "dailyTitle": "Daily News",
     "viewAll": "View All"
+  },
+  "wiki": {
+    "title": "Wiki",
+    "subtitle": "Browse and semantically search the Feishu knowledge base",
+    "docCount": "docs",
+    "emptyTitle": "No content yet",
+    "emptyDesc": "Wiki documents will appear here once synced.",
+    "nonDocHint": "Not available online",
+    "breadcrumbLabel": "Wiki navigation",
+    "breadcrumbHome": "Home",
+    "searchGroup": "Wiki",
+    "searchLoading": "Searching wiki",
+    "searchError": "Wiki search unavailable"
   },
   "notFound": {
     "title": "Page Not Found",

@@ -15,8 +15,9 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Search, FileText } from 'lucide-react';
-import { useTranslations } from 'next-intl';
+import { useTranslations, useLocale } from 'next-intl';
 import { usePagefind } from '@/components/search/usePagefind';
+import WikiSearchResults, { useWikiSearch } from '@/components/search/WikiSearchResults';
 
 interface SearchDialogV2Props {
   open: boolean;
@@ -28,17 +29,26 @@ export default function SearchDialogV2({
   onOpenChange,
 }: SearchDialogV2Props) {
   const router = useRouter();
+  const locale = useLocale();
   const t = useTranslations('nav');
   const [query, setQuery] = useState('');
   const { results, loading, search } = usePagefind();
+  // 知识库语义搜索分组（R6）：共用下方 200ms 防抖，q≥2 字符才发请求
+  const {
+    results: wikiResults,
+    loading: wikiLoading,
+    error: wikiError,
+    search: searchWiki,
+  } = useWikiSearch(locale);
 
-  // 防抖搜索
+  // 防抖搜索（Pagefind 文章结果行为不变，wiki 查询并行触发）
   useEffect(() => {
     const timer = setTimeout(() => {
       search(query);
+      searchWiki(query);
     }, 200);
     return () => clearTimeout(timer);
-  }, [query, search]);
+  }, [query, search, searchWiki]);
 
   // 关闭（ESC/遮罩/选择结果）时同步清空输入，替代 effect 内 setState
   const handleOpenChange = useCallback(
@@ -57,14 +67,14 @@ export default function SearchDialogV2({
     [handleOpenChange, router]
   );
 
-  // Enter 直接打开首个结果
+  // Enter 打开首个结果（文章结果优先，无文章结果时落到首个知识库结果）
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter' && results.length > 0) {
-        handleSelect(results[0].url);
-      }
+      if (e.key !== 'Enter') return;
+      const firstUrl = results[0]?.url ?? wikiResults[0]?.url;
+      if (firstUrl) handleSelect(firstUrl);
     },
-    [results, handleSelect]
+    [results, wikiResults, handleSelect]
   );
 
   return (
@@ -106,7 +116,7 @@ export default function SearchDialogV2({
           </div>
         </div>
 
-        {/* 搜索结果 */}
+        {/* 搜索结果（文章 Pagefind 结果在前，知识库语义分组其后） */}
         <div className="max-h-72 overflow-y-auto">
           {results.map((result) => (
             <button
@@ -140,6 +150,15 @@ export default function SearchDialogV2({
               </div>
             </button>
           ))}
+
+          {/* 知识库语义搜索分组（置于 Pagefind 结果之后，行为不变） */}
+          <WikiSearchResults
+            results={wikiResults}
+            loading={wikiLoading}
+            error={wikiError}
+            query={query}
+            onSelect={handleSelect}
+          />
         </div>
 
         {/* 空态（未输入） */}
@@ -157,8 +176,8 @@ export default function SearchDialogV2({
           </div>
         )}
 
-        {/* 无结果 */}
-        {query && !loading && results.length === 0 && (
+        {/* 无结果（文章与知识库均为空才显示） */}
+        {query && !loading && !wikiLoading && results.length === 0 && wikiResults.length === 0 && (
           <div className="flex flex-col items-center justify-center gap-2 px-4 py-10">
             <p className="font-mono text-[11px] uppercase tracking-[0.26em] text-primary">
               0 Results

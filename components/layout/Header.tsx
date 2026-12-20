@@ -28,8 +28,9 @@ const SearchDialog = dynamic(() => import('@/components/ui-v2/SearchDialogV2'), 
   ssr: false,
 });
 
-const NAV_LINKS: { href: string; labelKey: 'home' | 'aiNews' | 'ai' | 'cognition' | 'premiumCourse' | 'portfolio' | 'archive' | 'resume'; accent?: boolean }[] = [
+const NAV_LINKS: { href: string; labelKey: 'home' | 'wiki' | 'aiNews' | 'ai' | 'cognition' | 'premiumCourse' | 'portfolio' | 'archive' | 'resume'; accent?: boolean }[] = [
   { href: '/', labelKey: 'home' },
+  { href: '/wiki', labelKey: 'wiki' },
   { href: '/daily-news', labelKey: 'aiNews' },
   { href: '/category/ai', labelKey: 'ai' },
   { href: '/category/human-3-0', labelKey: 'cognition' },

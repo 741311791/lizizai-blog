@@ -33,11 +33,18 @@ export interface Env {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    // wiki 语义搜索（Phase 3，R5）：公开查询端点（自带白名单 CORS + OPTIONS 204 预检）。
+    // 置于全局 OPTIONS 之前：本端点用 Origin 白名单，不吃全局 '*' 预检
+    if (url.pathname === '/wiki/search') {
+      const { handleWikiSearch } = await import('./wiki-search');
+      return handleWikiSearch(request, env);
+    }
+
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
-
-    const url = new URL(request.url);
 
     // 健康检查
     if (url.pathname === '/health') {

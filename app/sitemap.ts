@@ -11,6 +11,7 @@ export const revalidate = 3600;
 
 import { MetadataRoute } from 'next';
 import { getAllArticles, getCategories, getAllTags } from '@/lib/blog-data';
+import { getWikiIndex, getDocxNodes } from '@/lib/wiki-data';
 import { siteConfig } from '@/lib/seo';
 
 /** 取文章集合的最新发布时间；空集合回退当前时间（页面本身仍随发版更新） */
@@ -79,6 +80,35 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     }));
   });
 
+  // Wiki 知识库页面（Phase 3）：列表页 + 每个 docx 节点
+  // wiki 数据源失败（同步未跑/不可达）时跳过 wiki 条目，不阻塞 sitemap 其余部分
+  const wikiPages: MetadataRoute.Sitemap = [];
+  const wikiIndex = await getWikiIndex();
+  if (wikiIndex) {
+    const listLastModified = new Date(wikiIndex.syncedAt);
+    wikiPages.push(
+      ...locales.map((locale) => ({
+        url: localeUrl(locale, '/wiki'),
+        lastModified: listLastModified,
+        changeFrequency: 'daily' as const,
+        priority: 0.7,
+      }))
+    );
+    for (const node of getDocxNodes(wikiIndex.nodes)) {
+      const lastModified = new Date(node.objEditTime);
+      // 中文 slug 统一百分号编码，保证 sitemap XML 输出规范
+      const wikiPath = encodeURI(`/wiki/${node.slug}`);
+      wikiPages.push(
+        ...locales.map((locale) => ({
+          url: localeUrl(locale, wikiPath),
+          lastModified,
+          changeFrequency: 'weekly' as const,
+          priority: 0.6,
+        }))
+      );
+    }
+  }
+
   // feed 内容均由文章驱动：统一取全量文章最新发布时间
   const latestArticleAt = latestModified(articles);
 
@@ -104,5 +134,5 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     ),
   ];
 
-  return [...staticPages, ...articlePages, ...categoryPages, ...tagPages, ...feedPages];
+  return [...staticPages, ...articlePages, ...categoryPages, ...tagPages, ...wikiPages, ...feedPages];
 }

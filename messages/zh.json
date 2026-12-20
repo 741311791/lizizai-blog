@@ -1,6 +1,7 @@
 {
   "nav": {
     "home": "首页",
+    "wiki": "知识库",
     "ai": "AI",
     "human3": "HUMAN 3.0",
     "cognition": "认知提升",
@@ -276,6 +277,19 @@
   "aiNews": {
     "dailyTitle": "每日资讯",
     "viewAll": "查看全部"
+  },
+  "wiki": {
+    "title": "知识库",
+    "subtitle": "飞书知识库的站内浏览与语义检索",
+    "docCount": "篇文档",
+    "emptyTitle": "知识库暂无内容",
+    "emptyDesc": "同步完成后即可在此浏览知识库文档。",
+    "nonDocHint": "暂不支持在线查看",
+    "breadcrumbLabel": "知识库导航",
+    "breadcrumbHome": "首页",
+    "searchGroup": "知识库",
+    "searchLoading": "正在检索知识库",
+    "searchError": "知识库检索暂不可用"
   },
   "notFound": {
     "title": "页面未找到",

@@ -57,6 +57,7 @@ const CLIENT_NAMESPACES = [
   'subscribe',
   'notFound',
   'error',
+  'wiki',
 ];
 
 function pickClientMessages(messages: AbstractIntlMessages): AbstractIntlMessages {

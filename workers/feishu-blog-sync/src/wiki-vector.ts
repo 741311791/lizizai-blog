@@ -31,11 +31,24 @@ export interface VectorizeVector {
   metadata?: Record<string, string | number | boolean>;
 }
 
-/** Vectorize binding：只需 upsert / deleteByIds / describe（describe 返回形状待线上复核） */
+/** query 单条命中（Phase 3 /wiki/search 用；returnMetadata:'all' 时 metadata 为全量） */
+export interface VectorizeMatch {
+  id: string;
+  score: number;
+  metadata?: Record<string, string | number | boolean>;
+}
+
+/** Vectorize binding：只需 upsert / deleteByIds / describe / query（describe 返回形状待线上复核） */
 export interface VectorizeBinding {
   upsert(vectors: VectorizeVector[]): Promise<{ mutationId?: string }>;
   deleteByIds(ids: string[]): Promise<{ mutationId?: string }>;
   describe(): Promise<{ dimensions: number; vectorCount: number; processedUpToDatetime?: string; processedUpToMutation?: string; vectorType?: string }>;
+  // Phase 3 查询面（仅类型声明，reindex/debug 路径不调用，行为零变更）
+  // binding 签名：vector 首参、选项次参（线上实测单对象入参报 0 dimensions）
+  query(
+    vector: number[],
+    options?: { topK?: number; returnValues?: boolean; returnMetadata?: 'none' | 'all' | 'indexed' }
+  ): Promise<{ matches?: VectorizeMatch[]; count?: number }>;
 }
 
 // ─── 数据契约（与 wiki-sync.ts 的 delta 落盘 / chunks.json 对应） ───
