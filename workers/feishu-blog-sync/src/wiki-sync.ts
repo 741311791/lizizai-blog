@@ -67,10 +67,13 @@ export function slugifyWiki(text: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-/** 飞书毫秒时间戳字符串 → ISO（缺失/非法 → epoch 0，增量判断按"需同步"处理） */
-export function msToIso(ms: string | undefined): string {
-  const n = parseInt(ms || '0');
-  return Number.isFinite(n) && n > 0 ? new Date(n).toISOString() : new Date(0).toISOString();
+/**
+ * 飞书 wiki v2 obj_edit_time/obj_create_time 是【秒级】时间戳字符串（实测 1775987351 =
+ * 2026-04-12T17:49Z），与 drive 文件 modified_time 同单位。→ ISO（缺失/非法 → epoch 0）
+ */
+export function msToIso(sec: string | undefined): string {
+  const n = parseInt(sec || '0');
+  return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : new Date(0).toISOString();
 }
 
 function isoToMs(iso: string): number {

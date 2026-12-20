@@ -13,6 +13,7 @@ import {
   assignSlugs,
   collectWikiTree,
   computeWikiDelta,
+  msToIso,
   performWikiSync,
   slugifyWiki,
   type WikiIndex,
@@ -64,7 +65,8 @@ function treeNode(
   };
 }
 
-const iso = (ms: number) => new Date(ms).toISOString();
+/** 与生产 msToIso 同语义：wiki v2 时间戳为秒 */
+const iso = (sec: number) => new Date(sec * 1000).toISOString();
 const tokens = (nodes: Array<{ node_token: string }>) => nodes.map(n => n.node_token).join(',');
 
 async function main() {
@@ -117,6 +119,13 @@ async function main() {
     assert(slugifyWiki('!!!') === '', '5a. 全符号 slugify 为空串');
     const slugs = assignSlugs([{ nodeToken: 'n1', title: '!!!' }], new Map());
     assert(slugs.get('n1') === 'untitled', `5b. 空串兜底 'untitled'，实测 ${slugs.get('n1')}`);
+  }
+
+  // 5c. 单位锁定：wiki v2 obj_edit_time 是【秒】级时间戳（实测 1775987351 = 2026-04-12），
+  // msToIso 必须 ×1000，防止再犯秒/毫秒混淆（真实 API 曾因此落成 1970 年）
+  {
+    const iso = msToIso('1775987351');
+    assert(iso === '2026-04-12T09:49:11.000Z', `5c. msToIso 秒级单位锁定，实测 ${iso}`);
   }
 
   console.log('\n── 测试: computeWikiDelta() objEditTime vs checkpoint 增量判断 ──\n');
