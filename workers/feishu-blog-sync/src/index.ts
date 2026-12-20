@@ -114,9 +114,15 @@ export default {
       // describe 失败不拖垮整个 debug 响应（本地 wrangler dev 无 binding 等场景）
       let vectorCount: number | null = null;
       let vectorError: string | undefined;
+      let describeRaw: Record<string, unknown> | undefined;
       try {
-        const info = await env.VECTORIZE.describe();
-        vectorCount = info.vectorsCount;
+        const info = await env.VECTORIZE.describe() as unknown as Record<string, unknown>;
+        describeRaw = info;
+        // 字段名兼容：不同版本返回 vectorsCount / vectorCount（取第一个数值型命中）
+        for (const key of ['vectorsCount', 'vectorCount', 'vectors_count']) {
+          const v = (info as Record<string, unknown>)[key];
+          if (typeof v === 'number') { vectorCount = v; break; }
+        }
       } catch (err) {
         vectorError = String(err);
       }
@@ -126,6 +132,7 @@ export default {
         chunkTotal,
         vectorCount,
         ...(vectorError ? { vectorError } : {}),
+        ...(describeRaw ? { describeRaw } : {}),
       }, null, 2), {
         status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders },
       });

@@ -35,7 +35,7 @@ export interface VectorizeVector {
 export interface VectorizeBinding {
   upsert(vectors: VectorizeVector[]): Promise<{ mutationId?: string }>;
   deleteByIds(ids: string[]): Promise<{ mutationId?: string }>;
-  describe(): Promise<{ dimensions: number; vectorType: string; vectorsCount: number }>;
+  describe(): Promise<{ dimensions: number; vectorCount: number; processedUpToDatetime?: string; processedUpToMutation?: string; vectorType?: string }>;
 }
 
 // ─── 数据契约（与 wiki-sync.ts 的 delta 落盘 / chunks.json 对应） ───
