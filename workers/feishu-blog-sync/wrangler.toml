@@ -20,6 +20,8 @@ bucket_name = "lizizai-blog"
 [vars]
 FEISHU_APP_ID = "cli_a951d50564f89bb5"
 FEISHU_FOLDER_TOKEN = "RnSDfNdqZlcEtud4JjpcjtpKncg"
+# 飞书知识库空间 ID（非敏感明文，wiki 同步用；为空时 wiki 同步自动跳过）
+FEISHU_WIKI_SPACE_ID = "7627807590889556928"
 R2_BASE_PATH = "blog-data"
 # 与 GitHub Actions 写侧一致：R2 自定义域（2026-12 随基础设施域名迁移换绑到主域子域）
 R2_PUBLIC_URL = "https://cdn.lizizai.xyz"

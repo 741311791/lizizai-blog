@@ -20,6 +20,18 @@ export interface FeishuBlock {
   [key: string]: any;
 }
 
+export interface WikiNode {
+  node_token: string;
+  obj_token: string;
+  obj_type: string; // 'docx' | 'sheet' | 'bitable' | ...
+  title: string;
+  parent_node_token?: string;
+  has_child: boolean;
+  obj_edit_time: string; // 毫秒时间戳字符串
+  obj_create_time: string; // 毫秒时间戳字符串
+  node_type: string; // 'origin' | 'shortcut'
+}
+
 export class FeishuClient {
   private appId: string;
   private appSecret: string;
@@ -210,6 +222,51 @@ export class FeishuClient {
     }
 
     return result;
+  }
+
+  /**
+   * 列出知识空间节点（wiki/v2/spaces/:space_id/nodes）
+   * parentNodeToken 缺省时返回顶层节点。
+   * 分页封装：page_size=50 循环 page_token；权限过滤可能导致某页 items 为空但
+   * has_more=true，必须继续翻页（research §2.1）
+   */
+  async listWikiNodes(spaceId: string, parentNodeToken?: string): Promise<WikiNode[]> {
+    const token = await this.getToken();
+    const nodes: WikiNode[] = [];
+    let pageToken: string | null = null;
+
+    do {
+      const url = new URL(`${FEISHU_BASE_URL}/wiki/v2/spaces/${spaceId}/nodes`);
+      url.searchParams.set('page_size', '50');
+      if (parentNodeToken) url.searchParams.set('parent_node_token', parentNodeToken);
+      if (pageToken) url.searchParams.set('page_token', pageToken);
+
+      const res = await fetch(url.toString(), {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+
+      const data = await res.json() as any;
+      if (data.code !== 0) {
+        throw new Error(`Failed to list wiki nodes: ${data.msg}`);
+      }
+
+      for (const item of data.data?.items || []) {
+        nodes.push({
+          node_token: item.node_token,
+          obj_token: item.obj_token || '',
+          obj_type: item.obj_type || '',
+          title: item.title || '',
+          parent_node_token: item.parent_node_token,
+          has_child: !!item.has_child,
+          obj_edit_time: item.obj_edit_time || '0',
+          obj_create_time: item.obj_create_time || '0',
+          node_type: item.node_type || 'origin',
+        });
+      }
+      pageToken = data.data?.has_more ? (data.data?.page_token || null) : null;
+    } while (pageToken);
+
+    return nodes;
   }
 
   /**

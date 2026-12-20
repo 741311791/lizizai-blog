@@ -20,6 +20,12 @@ on:
         required: false
         default: ''
         type: string
+      # 只同步飞书知识库（Wiki），跳过文章同步；用于 wiki 定向重跑与首轮建库
+      wiki_only:
+        description: '只同步知识库（Wiki），跳过文章同步'
+        required: false
+        default: 'false'
+        type: boolean
 
 jobs:
   sync:
@@ -64,12 +70,14 @@ jobs:
           R2_BUCKET_NAME: lizizai-blog
           R2_BASE_PATH: blog-data
           R2_PUBLIC_URL: https://cdn.lizizai.xyz
+          # 飞书知识库空间 ID（非敏感明文；为空时 wiki 同步自动跳过）
+          FEISHU_WIKI_SPACE_ID: "7627807590889556928"
           # workflow_dispatch 的 only 输入经环境变量传参，不把输入直接拼进 shell；
           # 定时触发时该输入为空串，行为与以前一致
           SYNC_ONLY: ${{ inputs.only }}
         # force_sync 为 boolean input，不可用 == 'true' 字符串比较（GH 表达式中恒 false）
         # ${SYNC_ONLY:+--only "$SYNC_ONLY"}：SYNC_ONLY 非空才追加 --only（bash 的 :+ 参数展开）
-        run: npx tsx src/cli.ts ${{ inputs.force_sync && '--force' || '' }} ${SYNC_ONLY:+--only "$SYNC_ONLY"}
+        run: npx tsx src/cli.ts ${{ inputs.force_sync && '--force' || '' }} ${{ inputs.wiki_only && '--wiki-only' || '' }} ${SYNC_ONLY:+--only "$SYNC_ONLY"}
         working-directory: workers/feishu-blog-sync
 
       - name: 刷新前端缓存（ISR 按需 revalidate）
