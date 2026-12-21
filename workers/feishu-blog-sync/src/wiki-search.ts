@@ -35,13 +35,23 @@ const SNIPPET_LEN = 120;
 const MIN_QUERY_LEN = 2;
 const LANG_WHITELIST = ['zh', 'en'] as const;
 
-/** CORS 白名单：生产域 + 本地 dev（cover.localhost 为截图/开发子域习惯用法） */
+/** CORS 白名单：生产域精确匹配 + 本地 dev 主机名不限端口（dev server 端口可能漂移，如 3001） */
 const CORS_ORIGINS = new Set([
   'https://lizizai.xyz',
   'https://www.lizizai.xyz',
-  'http://localhost:3000',
-  'http://cover.localhost:3000',
 ]);
+const CORS_LOCAL_HOSTS = new Set(['localhost', 'cover.localhost', '127.0.0.1']);
+
+function isAllowedOrigin(origin: string | null): boolean {
+  if (!origin) return false;
+  if (CORS_ORIGINS.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    return u.protocol === 'http:' && CORS_LOCAL_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 /** 令牌桶：10 次/分钟/IP */
 const RATE_LIMIT = 10;
@@ -97,7 +107,7 @@ export interface WikiSearchResponse {
 /** 按请求 Origin 解析 CORS 头：白名单命中回显 origin；无 Origin（curl/SSR）不下发 ACAO */
 function corsHeadersFor(request: Request): Record<string, string> {
   const origin = request.headers.get('Origin');
-  if (!origin || !CORS_ORIGINS.has(origin)) return {};
+  if (!isAllowedOrigin(origin)) return {};
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
