@@ -97,6 +97,10 @@ export type ArticleReindexResult = ReindexResult;
 const EMBED_BATCH = 64;
 const UPSERT_BATCH = 500;
 const DELETE_BATCH = 1000;
+// embed 聚合批次的消费并发度：子请求总数不变（仍等于批次数），只压墙钟——首轮线上实测
+// 串行 130s+ 撞 Actions curl --max-time 120（curl (28) timeout）。3 为保守值，过高怕触发
+// Workers AI 每分钟限流
+const EMBED_CONCURRENCY = 3;
 const EMBED_MODEL = '@cf/baai/bge-m3';
 
 /** 按块数生成该文档的全部向量 id：{nodeToken}#{0..n-1}（n≤0 → 空数组） */
@@ -232,6 +236,19 @@ const ARTICLE_DELETE_SPIKE = 300;
  * 消费 article-vector-delta.json：先删后插 → 全部成功删 delta 返回计数；任何失败保留
  * delta 返回 ok:false（HTTP 侧映射 500），processed 带已完成进度。重跑同一 delta 幂等。
  *
+ * embed 采用「跨篇聚合 + 全局分批 + 受限并发」——首轮线上实测教训：初版逐篇 embed，
+ * 259 篇 = 259 次 AI.run 子请求，① 超免费层 50 subrequest 上限中途报错，② 串行墙钟
+ * 130s+ 撞 Actions curl --max-time 120（curl (28) timeout）。正确形态：
+ * - 循环前把全部 upserts 的 texts 顺序拼接为 allTexts，并以 docSpans 记录每篇的全局区间
+ *   {u, start, count}——批次数按总块数算（≤64/批，1500 块 ≈ 24 批），与篇数无关
+ * - 并发 3 worker 池消费批次（cursor 领取 + Promise.all；JS 单线程无竞态）：子请求总数
+ *   不变，墙钟 ÷3
+ * - 向量组装：全局序号 g → 批次 floor(g/EMBED_BATCH) / 批内 g%EMBED_BATCH 映射回
+ *   embedding；向量 id 用篇内序号 j（article:{slug}#{j}，与 delete id 段 0..n-1 对齐不变）
+ * - 内存核算：1500 chunks × 1024 floats ≈ JS 数组 ~12MB × 2（batchEmbeddings + vectors）
+ *   ≈ 25MB < 128MB worker 内存 ✓
+ * - wiki 线保持逐篇模式不动（wiki 文档小、量少，无此问题）
+ *
  * 与 reindexWikiVectors 的差异：
  * - upsert 文本直接取 delta 内嵌 texts，不读 chunks.json（Actions 侧已内嵌——免费层
  *   50 subrequest/请求约束的解法：全量首轮 257 篇 ≈ 1500 块 → ~24 embed 批 + ~3 upsert 批
@@ -271,6 +288,9 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
   }
 
   const processed = { upsertedDocs: 0, upsertedVectors: 0, deletedIds: 0 };
+  // 跨篇聚合结构声明在 try 外（catch 报告进度用；错误早于聚合时保持空数组）
+  const docSpans: Array<{ u: (typeof upserts)[number]; start: number; count: number }> = [];
+  const allTexts: string[] = [];
 
   try {
     // 1. 先删后插（顺序契约同 wiki：缩容剪枝的旧 id 段与同文章新 id 段重叠，先插后删会误删新向量）
@@ -283,47 +303,76 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
       }
     }
 
-    // 2. 逐篇消费内嵌 texts：分批 embed（复用 ≤64/批 + 重试）→ 组装向量 → 分批 upsert（≤500/批）
+    // 2. 跨篇聚合 texts：全部 upserts 的 texts 顺序拼接 + 每篇的全局区间
+    //    （逐篇 embed 是首轮线上实测的翻车点，见函数头注释）
+    let spanCursor = 0;
     for (const u of upserts) {
       const texts = Array.isArray(u.texts) ? u.texts : [];
-      const vectors: VectorizeVector[] = [];
-      for (let i = 0; i < texts.length; i += EMBED_BATCH) {
-        const batch = texts.slice(i, i + EMBED_BATCH);
-        const embeddings = await embedBatch(env.AI, batch);
-        batch.forEach((_, j) => {
-          vectors.push({
-            id: `article:${u.slug}#${i + j}`, // idx 为全篇块序号，与删除 id 段 0..n-1 对齐
-            values: embeddings[j],
-            metadata: {
-              type: 'article',
-              slug: u.slug,
-              title: u.title,
-              category: u.category,
-            },
-          });
+      docSpans.push({ u, start: spanCursor, count: texts.length });
+      for (const t of texts) allTexts.push(t);
+      spanCursor += texts.length;
+    }
+
+    // 3. 全局分批（≤64/批）→ 并发 3 worker 池消费：cursor 领取 + Promise.all；
+    //    JS 单线程 cursor++ 无竞态。embed 全部成功才进入 upsert——embed 失败则本轮 0 向量入库
+    const batches: string[][] = [];
+    for (let i = 0; i < allTexts.length; i += EMBED_BATCH) {
+      batches.push(allTexts.slice(i, i + EMBED_BATCH));
+    }
+    const batchEmbeddings: number[][][] = new Array(batches.length);
+    let batchCursor = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(EMBED_CONCURRENCY, batches.length) }, async () => {
+        while (batchCursor < batches.length) {
+          const i = batchCursor++;
+          batchEmbeddings[i] = await embedBatch(env.AI, batches[i]);
+        }
+      })
+    );
+
+    // 4. 组装向量：全局序号 g → 批次 floor(g/EMBED_BATCH)/批内 g%EMBED_BATCH 映射回
+    //    embedding；id 用篇内序号 j（与删除 id 段 0..n-1 对齐），metadata 契约不变
+    const vectors: VectorizeVector[] = [];
+    for (const span of docSpans) {
+      for (let j = 0; j < span.count; j++) {
+        const g = span.start + j;
+        vectors.push({
+          id: `article:${span.u.slug}#${j}`,
+          values: batchEmbeddings[Math.floor(g / EMBED_BATCH)][g % EMBED_BATCH],
+          metadata: {
+            type: 'article',
+            slug: span.u.slug,
+            title: span.u.title,
+            category: span.u.category,
+          },
         });
       }
-
-      for (let i = 0; i < vectors.length; i += UPSERT_BATCH) {
-        await env.VECTORIZE.upsert(vectors.slice(i, i + UPSERT_BATCH));
-      }
-      processed.upsertedDocs++;
-      processed.upsertedVectors += vectors.length;
     }
+
+    // 5. 全量向量数组 ≤500/批 upsert（进度随批累计：upsert 阶段失败时已写批次保留，重跑幂等）
+    for (let i = 0; i < vectors.length; i += UPSERT_BATCH) {
+      const batch = vectors.slice(i, i + UPSERT_BATCH);
+      await env.VECTORIZE.upsert(batch);
+      processed.upsertedVectors += batch.length;
+    }
+    processed.upsertedDocs = upserts.length;
   } catch (err) {
-    // 部分失败（含 embed 批次中途遇 50-subrequest 上限类错误）：保留 delta 下轮继续，报告进度
+    // 部分失败（含 embed 批次中途遇 50-subrequest 上限类错误）：保留 delta 下轮继续。
+    // embed 阶段失败 → 本轮 0 向量入库；upsert 阶段失败 → 已写批次保留（幂等覆盖同 id）。
+    // upsertedDocs = 区间被已写向量完全覆盖的篇数（向量按文档序组装，可用全局计数推断）
+    const upsertedDocs = docSpans.filter(s => s.start + s.count <= processed.upsertedVectors).length;
     return {
       ok: false,
       error: String(err),
       upserts: upserts.length,
       deletes: deletes.length,
       vectors: processed.upsertedVectors,
-      processed,
+      processed: { upsertedDocs, upsertedVectors: processed.upsertedVectors, deletedIds: processed.deletedIds },
     };
   }
 
-  // 3. 全部成功：消费完毕，清空 delta
+  // 6. 全部成功：消费完毕，清空 delta
   await env.R2.delete(deltaKey);
-  console.log(`[article-reindex] 完成: upserts=${upserts.length} docs / ${processed.upsertedVectors} vectors, deletes=${deletes.length} entries / ${processed.deletedIds} ids`);
+  console.log(`[article-reindex] 完成: upserts=${upserts.length} docs / ${processed.upsertedVectors} vectors (embed ${Math.ceil(allTexts.length / EMBED_BATCH)} 批 × 并发${EMBED_CONCURRENCY}), deletes=${deletes.length} entries / ${processed.deletedIds} ids`);
   return { ok: true, upserts: upserts.length, deletes: deletes.length, vectors: processed.upsertedVectors };
 }

@@ -1,9 +1,15 @@
 /**
  * wiki-vector.ts（worker 侧 reindex）单元测试
  *
- * 覆盖：chunkIds 生成、先删后插顺序契约（缩容剪枝安全）、embed/upsert 分批、
+ * wiki 线（1–10）：chunkIds 生成、先删后插顺序契约（缩容剪枝安全）、embed/upsert 分批、
  * embed 失败重试 1 次、部分失败保留 delta（幂等重跑前提）、delta 缺失/空/脏文件
  * 分支、向量 metadata 契约（slug/title/path/nodeToken/chunkIdx）。
+ *
+ * article 线（11–19，12-22 Phase 2）：texts 内嵌消费（跨篇聚合 + 全局分批 ≤64 + 并发 3
+ * worker 池——embed 调用次数 == ceil(总块数/64) 而非篇数，259 篇逐篇 embed 的线上翻车
+ * 回归锚）、全局序号→批次/批内映射对位（不串位）、article: id（篇内序号与 delete 段
+ * 对齐）、type metadata、先删后插、删除尖峰保险丝（>300 拒绝 / 300 放行）、embed 阶段
+ * 失败 0 向量入库 / upsert 阶段部分失败进度上报、双 delta 线互不干扰。
  *
  * 运行: npx tsx src/__tests__/wiki-vector.test.ts
  */
@@ -46,16 +52,24 @@ function mockR2(initial: Record<string, string> = {}) {
   };
 }
 
-/** Workers AI mock：记录每批条数；embed 值用 [文本长度, 序号] 便于断言对应关系 */
+/** Workers AI mock：记录每批条数与并发峰值；embed 值用 [文本长度, 批内序号] 便于断言对位 */
 function mockAI(opts: { failFirstN?: number; failAfter?: number } = {}) {
   const embedCalls: number[] = [];
   let failuresLeft = opts.failFirstN ?? 0; // 前 N 次调用失败（重试场景）
   let callCount = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
   return {
     embedCalls,
+    maxInFlight: () => maxInFlight,
     ai: {
       run: async (_model: string, input: { text: string[] }) => {
         callCount++;
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        // 让出执行：并发池的可观察性前提（run 全同步则峰值恒为 1）
+        await Promise.resolve();
+        inFlight--;
         if (failuresLeft > 0) {
           failuresLeft--;
           throw new Error('transient embed failure');
@@ -64,21 +78,26 @@ function mockAI(opts: { failFirstN?: number; failAfter?: number } = {}) {
           throw new Error('persistent embed failure'); // 前 N 次成功后持续失败（部分失败场景）
         }
         embedCalls.push(input.text.length);
-        return { data: input.text.map(t => [t.length, 0]) };
+        return { data: input.text.map((t, k) => [t.length, k]) };
       },
     } as any,
   };
 }
 
-/** Vectorize mock：记录操作顺序（先删后插断言用），维护内存向量表供 describe 计数 */
-function mockVectorize() {
+/** Vectorize mock：记录操作顺序（先删后插断言用），维护内存向量表供 describe 计数；可注入 upsert 失败 */
+function mockVectorize(opts: { failUpsertAfterN?: number } = {}) {
   const ops: Array<{ op: 'upsert' | 'delete'; ids: string[] }> = [];
   const vectors = new Map<string, any>();
+  let upsertCalls = 0;
   return {
     ops,
     vectors,
     binding: {
       upsert: async (vs: any[]) => {
+        upsertCalls++;
+        if (opts.failUpsertAfterN !== undefined && upsertCalls > opts.failUpsertAfterN) {
+          throw new Error('persistent upsert failure'); // 前 N 批成功后持续失败（部分失败场景）
+        }
         ops.push({ op: 'upsert', ids: vs.map(v => v.id) });
         for (const v of vs) vectors.set(v.id, v);
         return {};
@@ -276,48 +295,88 @@ function putArticleDelta(
 }
 
 async function articleTests() {
-  console.log('\n── 测试: reindexArticleVectors() 正常路径（texts 内嵌 + article: id + type metadata + 先删后插） ──\n');
+  console.log('\n── 测试: reindexArticleVectors() 跨篇聚合（全局 texts + article: id + type metadata + 先删后插） ──\n');
 
-  // 11. texts 直接消费（不读 chunks.json）、删除先行、id/metadata 契约、成功删 delta
+  // 11. 跨篇聚合核心回归：A(3 块) + B(2 块) + C(空) → 全局 5 texts → 1 次 embed 调用
+  //     （而非逐篇 [3,2]）+ 删除先行 + id/metadata 契约 + 成功删 delta
   {
     const { store, r2 } = mockR2();
     // 故意不放任何 chunks.json：article delta 的 texts 内嵌消费必须不触达 R2 chunks
     putArticleDelta(store, {
-      upserts: [{ slug: 'post-a', title: '文章A', category: 'ai-daily', chunkCount: 3, texts: ['甲', '乙', '丙'] }],
+      upserts: [
+        { slug: 'post-a', title: '文章A', category: 'ai-daily', chunkCount: 3, texts: ['甲', '乙', '丙'] },
+        { slug: 'post-b', title: '文章B', category: 'notes', chunkCount: 2, texts: ['丁', '戊'] },
+        { slug: 'post-c', title: '空文章', category: 'notes', chunkCount: 0, texts: [] },
+      ],
       deletes: [{ slug: 'old-post', chunkCount: 2 }],
     });
     const mAI = mockAI();
     const mV = mockVectorize();
     const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
 
-    assert(res.ok === true && res.upserts === 1 && res.deletes === 1 && res.vectors === 3, `11a. 结果计数 ok/upserts=1/deletes=1/vectors=3，实际 ${JSON.stringify(res)}`);
-    assert(mV.ops.length === 2 && mV.ops[0].op === 'delete' && mV.ops[1].op === 'upsert', `11b. 先删后插，实际 ${JSON.stringify(mV.ops.map(o => o.op))}`);
-    assert(JSON.stringify(mV.ops[0].ids) === JSON.stringify(['article:old-post#0', 'article:old-post#1']), `11c. delete 按缓存块数生成 article: id 段，实测 ${JSON.stringify(mV.ops[0].ids)}`);
-    assert(JSON.stringify(mV.ops[1].ids) === JSON.stringify(['article:post-a#0', 'article:post-a#1', 'article:post-a#2']), `11d. upsert id=article:{slug}#{idx}，实测 ${JSON.stringify(mV.ops[1].ids)}`);
-    assert(!store.has(ARTICLE_DELTA_KEY), '11e. 全部成功后 delta 文件已删除');
-    const v = mV.vectors.get('article:post-a#1');
-    assert(!!v && v.metadata.type === 'article' && v.metadata.slug === 'post-a' && v.metadata.title === '文章A' && v.metadata.category === 'ai-daily', `11f. metadata 契约 {type,slug,title,category}，实际 ${JSON.stringify(v?.metadata)}`);
-    assert(v.values.length === 2 && v.values[0] === '乙'.length, `11g. embed 值与内嵌 texts 一一对应，实际 ${JSON.stringify(v.values)}`);
-    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([3]), `11h. 3 条 texts 单批 embed，实际 ${JSON.stringify(mAI.embedCalls)}`);
+    assert(res.ok === true && res.upserts === 3 && res.deletes === 1 && res.vectors === 5, `11a. 结果计数 ok/upserts=3/deletes=1/vectors=5，实际 ${JSON.stringify(res)}`);
+    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([5]), `11b. 跨篇聚合：embed 调用次数 == ceil(5/64)=1（5 条一批，而非逐篇 [3,2]），实际 ${JSON.stringify(mAI.embedCalls)}`);
+    assert(mAI.maxInFlight() === 1, `11c. 单批 → 1 个 worker（min(并发3, 批数1)），实际 ${mAI.maxInFlight()}`);
+    assert(mV.ops.length === 2 && mV.ops[0].op === 'delete' && mV.ops[1].op === 'upsert', `11d. 先删后插，实际 ${JSON.stringify(mV.ops.map(o => o.op))}`);
+    assert(JSON.stringify(mV.ops[0].ids) === JSON.stringify(['article:old-post#0', 'article:old-post#1']), `11e. delete 按缓存块数生成 article: id 段，实测 ${JSON.stringify(mV.ops[0].ids)}`);
+    assert(JSON.stringify(mV.ops[1].ids) === JSON.stringify(['article:post-a#0', 'article:post-a#1', 'article:post-a#2', 'article:post-b#0', 'article:post-b#1']), `11f. upsert id=article:{slug}#{篇内序号}（与 delete 段 0..n-1 对齐），实测 ${JSON.stringify(mV.ops[1].ids)}`);
+    const vb = mV.vectors.get('article:post-b#0');
+    assert(!!vb && vb.metadata.type === 'article' && vb.metadata.slug === 'post-b' && vb.metadata.title === '文章B' && vb.metadata.category === 'notes', `11g. metadata 契约 {type,slug,title,category}，实际 ${JSON.stringify(vb?.metadata)}`);
+    // 对位断言（mock embed 值 = [文本长度, 批内序号]）：全局序 g=0..4 ↔ [甲乙丙丁戊]
+    const va1 = mV.vectors.get('article:post-a#1');
+    assert(!!va1 && va1.values[0] === '乙'.length && va1.values[1] === 1, `11h. post-a#1 ← 全局 g=1 不串位，实际 ${JSON.stringify(va1?.values)}`);
+    assert(vb.values[0] === '丁'.length && vb.values[1] === 3, `11i. post-b#0 ← 全局 g=3（跨篇聚合对位），实际 ${JSON.stringify(vb.values)}`);
+    assert(mV.vectors.get('article:post-b#1').values[1] === 4, `11j. post-b#1 ← 全局 g=4，实际 ${JSON.stringify(mV.vectors.get('article:post-b#1').values)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '11k. 全部成功后 delta 文件已删除');
+    assert(!mV.vectors.has('article:post-c#0'), '11l. 0 块文章不产生向量');
   }
 
-  console.log('\n── 测试: reindexArticleVectors() 分批（embed ≤64 / upsert ≤500 / delete ≤1000） ──\n');
+  console.log('\n── 测试: reindexArticleVectors() 全局分批 + 并发 3（embed ≤64 / upsert ≤500 / delete ≤1000） ──\n');
 
-  // 12. 130 条 texts：embed 3 批（64/64/2）；upsert 单请求
+  // 12. X 70 texts + Y 60 texts = 130 → 全局 3 批 [64,64,2]，并发峰值 3；upsert 单请求
   {
     const { store, r2 } = mockR2();
-    const texts = Array.from({ length: 130 }, (_, i) => `第${i}段`);
+    const textsX = Array.from({ length: 70 }, (_, i) => `x${i}`);
+    const textsY = Array.from({ length: 60 }, (_, i) => `y${i}`);
     putArticleDelta(store, {
-      upserts: [{ slug: 'big-post', title: '长文章', category: 'notes', chunkCount: 130, texts }],
+      upserts: [
+        { slug: 'post-x', title: '文章X', category: 'notes', chunkCount: 70, texts: textsX },
+        { slug: 'post-y', title: '文章Y', category: 'notes', chunkCount: 60, texts: textsY },
+      ],
     });
     const mAI = mockAI();
     const mV = mockVectorize();
     const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
 
     assert(res.ok && res.vectors === 130, `12a. 130 向量全部写入，实际 ${JSON.stringify(res)}`);
-    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([64, 64, 2]), `12b. embed 分批 64/64/2，实际 ${JSON.stringify(mAI.embedCalls)}`);
-    assert(mV.ops.length === 1 && mV.ops[0].ids.length === 130, `12c. upsert 单请求 130 条（≤500 不再拆），实际 ${mV.ops.length} 次`);
-    assert(mV.vectors.has('article:big-post#129'), '12d. 末尾向量 id 正确');
+    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([64, 64, 2]), `12b. 全局分批 64/64/2（批次数=ceil(130/64)=3，与篇数 2 无关），实际 ${JSON.stringify(mAI.embedCalls)}`);
+    assert(mAI.maxInFlight() === 3, `12c. 并发 3（子请求总数不变，墙钟÷3），实际 ${mAI.maxInFlight()}`);
+    assert(mV.ops.length === 1 && mV.ops[0].ids.length === 130, `12d. upsert 单请求 130 条（≤500 不再拆），实际 ${mV.ops.length} 次`);
+    // 跨批对位：g=64 → 批1#0；g=70 → 批1#6；g=129 → 批2#1
+    assert(mV.vectors.get('article:post-x#64').values[1] === 0, '12e. x#64 ← g=64 批1#0');
+    const y0 = mV.vectors.get('article:post-y#0');
+    assert(!!y0 && y0.values[1] === 6 && y0.values[0] === 'y0'.length, `12f. y#0 ← g=70 批1#6（篇边界跨批不串位），实际 ${JSON.stringify(y0?.values)}`);
+    assert(mV.vectors.get('article:post-y#59').values[1] === 1, '12g. y#59 ← g=129 批2#1');
+  }
+
+  // 12b. 多篇小文档（线上翻车场景的最小复现）：10 篇 × 10 texts = 100
+  //      → embed 调用 2 次 == ceil(100/64)，≠ 篇数 10
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      upserts: Array.from({ length: 10 }, (_, d) => ({
+        slug: `post-${d}`, title: `文章${d}`, category: 'notes', chunkCount: 10,
+        texts: Array.from({ length: 10 }, (_, i) => `d${d}t${i}`),
+      })),
+    });
+    const mAI = mockAI();
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
+
+    assert(res.ok && res.vectors === 100, `12h. 100 向量全部写入，实际 ${JSON.stringify(res)}`);
+    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([64, 36]), `12i. embed 调用 2 次 == ceil(100/64)（≠ 篇数 10——259 篇=259 次子请求翻车点的回归锚），实际 ${JSON.stringify(mAI.embedCalls)}`);
+    assert(mAI.maxInFlight() === 2, `12j. 2 批 → 并发峰值 2，实际 ${mAI.maxInFlight()}`);
+    assert(mV.vectors.get('article:post-9#9').values[1] === 35, `12k. 末篇末块 ← g=99 批1#35（100 篇序聚合对位），实际 ${JSON.stringify(mV.vectors.get('article:post-9#9').values)}`);
   }
 
   // 13. 单篇超 1000 块：deleteByIds 按 1000/500 拆批（deletes 条目数 1 不触发保险丝）
@@ -361,9 +420,9 @@ async function articleTests() {
     assert(!store.has(ARTICLE_DELTA_KEY), '15b. 消费成功删除 delta');
   }
 
-  console.log('\n── 测试: reindexArticleVectors() 部分失败保留 delta / 空 delta / 双线互不干扰 ──\n');
+  console.log('\n── 测试: reindexArticleVectors() 部分失败保留 delta（embed 阶段 / upsert 阶段）/ 空 delta / 双线互不干扰 ──\n');
 
-  // 16. 第二篇 embed 持续失败：第一篇计入 processed，delta 保留，ok:false
+  // 16. embed 阶段失败（聚合语义：embed 全部成功才 upsert → 本轮 0 向量入库），delta 保留
   {
     const { store, r2 } = mockR2();
     putArticleDelta(store, {
@@ -372,14 +431,34 @@ async function articleTests() {
         { slug: 'bad-post', title: '坏文章', category: 'notes', chunkCount: 1, texts: ['坏一'] },
       ],
     });
-    const mAI = mockAI({ failAfter: 1 }); // good 的 1 批成功，bad 的 2 次尝试全失败
+    const mAI = mockAI({ failFirstN: 2 }); // 3 texts → 1 批，首次 + 重试全失败
     const mV = mockVectorize();
     const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
 
     assert(res.ok === false && !!res.error, `16a. 返回 ok:false + error，实际 ${JSON.stringify(res)}`);
-    assert(res.processed?.upsertedDocs === 1 && res.processed?.upsertedVectors === 2, `16b. processed 记录已完成进度，实际 ${JSON.stringify(res.processed)}`);
+    assert(res.processed?.upsertedVectors === 0 && res.processed?.upsertedDocs === 0, `16b. embed 阶段失败 → 本轮 0 向量入库，实际 ${JSON.stringify(res.processed)}`);
     assert(store.has(ARTICLE_DELTA_KEY), '16c. 部分失败保留 delta（下轮重试幂等）');
-    assert(mV.vectors.size === 2, `16d. 已完成文章的向量保留在库中，实际 ${mV.vectors.size}`);
+    assert(mV.vectors.size === 0, `16d. 库中无本轮向量（聚合后 embed 先于 upsert 全量完成），实际 ${mV.vectors.size}`);
+    assert(mV.ops.length === 0, '16e. 未进入 upsert 阶段');
+  }
+
+  // 16b. upsert 阶段部分失败：已写批次保留并计入 processed（区间完整覆盖的篇），delta 保留
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      upserts: [
+        { slug: 'post-a', title: '文章A', category: 'notes', chunkCount: 300, texts: Array.from({ length: 300 }, (_, i) => `A${i}`) },
+        { slug: 'post-b', title: '文章B', category: 'notes', chunkCount: 300, texts: Array.from({ length: 300 }, (_, i) => `B${i}`) },
+      ],
+    });
+    const mV = mockVectorize({ failUpsertAfterN: 1 }); // 600 向量 → upsert [500,100]，第 2 批持续失败
+    const res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+
+    assert(res.ok === false && !!res.error, `16f. upsert 部分失败 ok:false + error，实际 ${JSON.stringify(res)}`);
+    assert(res.processed?.upsertedVectors === 500, `16g. 已写批次计入进度，实际 ${JSON.stringify(res.processed)}`);
+    assert(res.processed?.upsertedDocs === 1, `16h. 仅区间被完全覆盖的篇计 docs（A 0..299 ⊆ 500；B 300..599 ⊄），实际 ${JSON.stringify(res.processed)}`);
+    assert(store.has(ARTICLE_DELTA_KEY), '16i. delta 保留');
+    assert(mV.vectors.size === 500, `16j. 已写 500 向量在库（重跑同 id 覆盖幂等），实际 ${mV.vectors.size}`);
   }
 
   // 17. delta 不存在 → 空转返回；空 delta（脏文件）→ 清掉
