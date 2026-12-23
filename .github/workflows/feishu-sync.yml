@@ -86,7 +86,7 @@ jobs:
         # article delta 按块数预算分片消费（SLICE_CHUNK_BUDGET=300：单片子请求 ≈11 且 CPU/内存轻量，
         # 免费层实测 1500 块/片会 503），单次请求只消费一片并把剩余游标回写 delta——
         # 因此本步循环调用直到 .articles.remaining=0；全部消费完 worker 删除 delta。
-        # 循环容错：偶发 5xx/超时连续计数，≥5 次才失败告警（瞬时抖动 sleep 后重试）。
+        # 循环容错：偶发 5xx/超时连续计数，≥10 次才失败告警（首轮 backfill 或限流突发时更耐心）。
         # 不设 if 门：默认 success() 门下同步失败/被杀时本步跳过，落盘的累积 delta
         # 留待下一轮成功运行消费（worker 幂等，upsert 重做无害）。
         env:
@@ -95,7 +95,7 @@ jobs:
         run: |
           remaining=999
           fails=0
-          for i in $(seq 1 40); do
+          for i in $(seq 1 80); do
             if resp=$(curl -sfS --max-time 300 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN"); then
               fails=0
               remaining=$(echo "$resp" | jq -r '.articles.remaining // 0')
@@ -104,8 +104,8 @@ jobs:
             else
               fails=$((fails+1))
               echo "reindex 第 $i 轮请求失败（连续第 $fails 次）"
-              [ "$fails" -ge 5 ] && { echo "::error::reindex 连续失败 $fails 次，中止"; exit 1; }
-              sleep 5
+              [ "$fails" -ge 10 ] && { echo "::error::reindex 连续失败 $fails 次，中止"; exit 1; }
+              sleep 8
             fi
           done
           [ "$remaining" = "0" ] || { echo "::error::article delta 未消费完（remaining=$remaining）"; exit 1; }
