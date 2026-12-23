@@ -80,9 +80,12 @@ jobs:
         run: npx tsx src/cli.ts ${{ inputs.force_sync && '--force' || '' }} ${{ inputs.wiki_only && '--wiki-only' || '' }} ${SYNC_ONLY:+--only "$SYNC_ONLY"}
         working-directory: workers/feishu-blog-sync
 
-      - name: Wiki 向量 reindex（消费 delta → embed + Vectorize）
-        # 同步器把本轮变更写成 R2 的 blog-data/wiki-vector-delta.json，worker 端点消费它完成
-        # embedding 与 Vectorize upsert/deletes；成功后 worker 删除 delta。
+      - name: Wiki 向量 reindex（消费 wiki/article delta → embed + Vectorize）
+        # 同步器把本轮变更写成 R2 的 wiki-vector-delta.json / article-vector-delta.json，
+        # worker 端点消费它们完成 embedding 与 Vectorize upsert/deletes。
+        # article delta 按块数预算分片消费（SLICE_CHUNK_BUDGET=1500，单请求子请求 ≈32<50），
+        # 单次请求只消费一片并把剩余游标回写 delta——因此本步循环调用直到 .articles.remaining=0；
+        # 全部消费完 worker 删除 delta，remaining 自然为 0；wiki 线空转轮次成本近零（空 delta 直接返回）。
         # 不设 if 门：默认 success() 门下同步失败/被杀时本步跳过，落盘的累积 delta
         # 留待下一轮成功运行消费（worker 幂等，upsert 重做无害）。
         # curl -sf 在 HTTP 非 2xx / 连接失败时 exit 非零，由下方通知步骤（failure() || cancelled()）告警
@@ -90,7 +93,14 @@ jobs:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         # 块标量：值里 "X-Sync-Token: ..." 含冒号+空格，单行 plain scalar 会被 YAML 拆成映射（js-yaml 实测报错）
         run: |
-          curl -sfS --max-time 600 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN"
+          remaining=999
+          for i in $(seq 1 15); do
+            resp=$(curl -sfS --max-time 300 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN") || exit 1
+            remaining=$(echo "$resp" | jq -r '.articles.remaining // 0')
+            [ "$remaining" = "0" ] && break
+            sleep 2
+          done
+          [ "$remaining" = "0" ] || { echo "::error::article delta 未消费完（remaining=$remaining）"; exit 1; }
 
       - name: 刷新前端缓存（ISR 按需 revalidate）
         # 同步成功后通知 Vercel 清除 ISR 与数据缓存，新文章秒级可见；

@@ -86,8 +86,16 @@ export interface ReindexResult {
   processed?: { upsertedDocs: number; upsertedVectors: number; deletedIds: number };
 }
 
-/** reindexArticleVectors 结果（与 ReindexResult 同形：/wiki/reindex 分侧合并响应） */
-export type ArticleReindexResult = ReindexResult;
+/**
+ * reindexArticleVectors 结果（分片消费协议）：ok=true 仅代表「本片成功」，
+ * remaining>0 表示 delta 已回写为剩余部分、待下一次 /wiki/reindex 继续消费。
+ */
+export interface ArticleReindexResult extends ReindexResult {
+  /** 本片写入向量数（=vectors；workflow 循环与对账用的显式字段） */
+  consumedVectors: number;
+  /** 剩余未消费 upsert 篇数（0 = delta 已全部消费并删除） */
+  remaining: number;
+}
 
 // 批量上限（官方建议值/保守值；Workers AI 单请求批量与 Vectorize 单次 upsert 上限
 // 待线上实测确认后可调大，见任务 research §7 与 design.md §9）：
@@ -233,26 +241,45 @@ export async function reindexWikiVectors(env: ReindexEnv): Promise<ReindexResult
 const ARTICLE_DELETE_SPIKE = 300;
 
 /**
- * 消费 article-vector-delta.json：先删后插 → 全部成功删 delta 返回计数；任何失败保留
- * delta 返回 ok:false（HTTP 侧映射 500），processed 带已完成进度。重跑同一 delta 幂等。
+ * 分片块数预算（游标续传协议）：每次 /wiki/reindex 只消费「一片」upserts，按块数从
+ * 顺序取整篇入片。1500 块 → embed ceil(1500/64)=24 批 + upsert ceil(1500/500)=3 批 +
+ * 固定开销 ~5（delta 读/回写、删除段）≈ 32 子请求 < 免费层 50（留安全余量）。
+ * 线上实测依据：语料 259 篇长日报实际 ≈ 3100+ 块，聚合修复后仍报 Too many subrequests
+ * （processed 0 死在 embed 阶段）——任何单次调用式方案都无解，必须分片 + workflow
+ * 循环调用（feishu-sync.yml reindex 步骤按 .articles.remaining 驱动，上限 15 轮）。
+ */
+const SLICE_CHUNK_BUDGET = 1500;
+
+/**
+ * 消费 article-vector-delta.json（分片消费 + 游标续传协议）。
+ * 线上实测依据：语料 259 篇长日报实际 ≈ 3100+ 块，聚合修复（全局分批 + 并发 3）后仍
+ * Too many subrequests（processed 0 死在 embed 阶段）——免费层 50 subrequest/请求下
+ * 任何单次调用式方案都无解，故每次调用只消费「一片」（SLICE_CHUNK_BUDGET 预算切片），
+ * 成功后把剩余部分重写回 delta（游标续传），由 workflow 循环调用直到 remaining=0。
  *
- * embed 采用「跨篇聚合 + 全局分批 + 受限并发」——首轮线上实测教训：初版逐篇 embed，
- * 259 篇 = 259 次 AI.run 子请求，① 超免费层 50 subrequest 上限中途报错，② 串行墙钟
- * 130s+ 撞 Actions curl --max-time 120（curl (28) timeout）。正确形态：
- * - 循环前把全部 upserts 的 texts 顺序拼接为 allTexts，并以 docSpans 记录每篇的全局区间
- *   {u, start, count}——批次数按总块数算（≤64/批，1500 块 ≈ 24 批），与篇数无关
- * - 并发 3 worker 池消费批次（cursor 领取 + Promise.all；JS 单线程无竞态）：子请求总数
- *   不变，墙钟 ÷3
- * - 向量组装：全局序号 g → 批次 floor(g/EMBED_BATCH) / 批内 g%EMBED_BATCH 映射回
- *   embedding；向量 id 用篇内序号 j（article:{slug}#{j}，与 delete id 段 0..n-1 对齐不变）
- * - 内存核算：1500 chunks × 1024 floats ≈ JS 数组 ~12MB × 2（batchEmbeddings + vectors）
- *   ≈ 25MB < 128MB worker 内存 ✓
+ * 单次调用流程：
+ * 0. 分片：从 upserts 顺序取整篇直到再加一篇超预算；单篇超预算独占一片（其块数有限，
+ *    本片 embed 批次 = ceil(单篇块数/64)，仍远低于上限）
+ * 1. deletes 先行一次性全消费（先删后插顺序契约同 wiki；量小，Actions 断路器保证占比安全）
+ * 2. 本片 texts 跨篇聚合（docSpans 记录每篇全局区间 {u, start, count}，批次数按块数算
+ *    与篇数无关——首轮线上教训：逐篇 embed 259 篇 = 259 次子请求）
+ * 3. 全局 ≤64/批分批 → 并发 3 worker 池（cursor 领取 + Promise.all；子请求总数不变，
+ *    墙钟 ÷3——二轮线上教训：串行墙钟撞 Actions curl 超时）
+ * 4. 向量组装：全局序号 g → 批次 floor(g/EMBED_BATCH) / 批内 g%EMBED_BATCH 映射回
+ *    embedding；向量 id 用篇内序号 j（article:{slug}#{j}，与 delete id 段 0..n-1 对齐不变）
+ * 5. ≤500/批 upsert
+ * 6. 游标续传：全部消费完 → 删 delta（remaining=0）；否则重写 delta 为剩余部分
+ *    （deletes 已全消费置空）→ remaining=rest.length，ok=true
+ * 7. 本片失败 → delta 重写为「本片未完成篇 + 未消费 rest」（已成功篇摘除，幂等重跑不
+ *    重复）→ ok:false 保留待续；回写自身失败也 ok:false（delta 原样保留，下轮整片重试）
+ * - 内存核算（单片 1500 块）：× 1024 floats ≈ JS 数组 ~12MB × 2（batchEmbeddings +
+ *   vectors）≈ 25MB < 128MB worker 内存 ✓
  * - wiki 线保持逐篇模式不动（wiki 文档小、量少，无此问题）
  *
+ * 幂等性：upsert 同 id 覆盖、deleteByIds 对不存在的 id 为 no-op——任何中断重跑收敛。
+ *
  * 与 reindexWikiVectors 的差异：
- * - upsert 文本直接取 delta 内嵌 texts，不读 chunks.json（Actions 侧已内嵌——免费层
- *   50 subrequest/请求约束的解法：全量首轮 257 篇 ≈ 1500 块 → ~24 embed 批 + ~3 upsert 批
- *   + 2 次 R2 读写 ≈ 30 subrequests）
+ * - upsert 文本直接取 delta 内嵌 texts，不读 chunks.json（Actions 侧已内嵌）
  * - 向量 id 加 `article:` 命名空间前缀（`article:{slug}#{idx}`，slug 已 slugify 不含 `#`，
  *   与 wiki `{nodeToken}#{idx}` 隔离；wiki 向量不迁移，搜索端按 metadata type 分流、缺省判 wiki）
  * - metadata = {type:'article', slug, title, category}（搜索响应透传 category 做分类徽标）
@@ -265,18 +292,18 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
   try {
     delta = await loadDelta<ArticleVectorDeltaFile>(env.R2, deltaKey);
   } catch (err) {
-    return { ok: false, error: `article delta 读取/解析失败（保留待排查）: ${err}`, upserts: 0, deletes: 0, vectors: 0 };
+    return { ok: false, error: `article delta 读取/解析失败（保留待排查）: ${err}`, upserts: 0, deletes: 0, vectors: 0, consumedVectors: 0, remaining: 0 };
   }
-  if (!delta) return { ok: true, upserts: 0, deletes: 0, vectors: 0 };
+  if (!delta) return { ok: true, upserts: 0, deletes: 0, vectors: 0, consumedVectors: 0, remaining: 0 };
 
   const upserts = delta.upserts ?? [];
   const deletes = delta.deletes ?? [];
   if (upserts.length === 0 && deletes.length === 0) {
     await env.R2.delete(deltaKey); // 空 delta 是脏文件：顺手清掉（同 wiki 语义）
-    return { ok: true, upserts: 0, deletes: 0, vectors: 0 };
+    return { ok: true, upserts: 0, deletes: 0, vectors: 0, consumedVectors: 0, remaining: 0 };
   }
 
-  // 删除尖峰保险丝：超限拒绝消费（delta 保留，wiki 消费不受影响）
+  // 删除尖峰保险丝：超限拒绝消费（delta 原样保留，wiki 消费不受影响）
   if (deletes.length > ARTICLE_DELETE_SPIKE) {
     return {
       ok: false,
@@ -284,16 +311,33 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
       upserts: upserts.length,
       deletes: deletes.length,
       vectors: 0,
+      consumedVectors: 0,
+      remaining: upserts.length, // 未消费任何 upsert
     };
   }
 
+  // 0. 分片切片：从 upserts 顺序取整篇直到再加一篇超块数预算；单篇超预算独占一片
+  //    （本片 embed 批次 = ceil(本片块数/64)，与篇数无关，见 SLICE_CHUNK_BUDGET 注释）
+  let sliceEnd = 0;
+  let sliceChunks = 0;
+  for (let i = 0; i < upserts.length; i++) {
+    const n = Array.isArray(upserts[i].texts) ? upserts[i].texts.length : 0;
+    if (sliceEnd > 0 && sliceChunks + n > SLICE_CHUNK_BUDGET) break;
+    sliceEnd = i + 1;
+    sliceChunks += n;
+  }
+  const slice = upserts.slice(0, sliceEnd);
+  const rest = upserts.slice(sliceEnd); // 游标续传：本轮不消费，成功后回写 delta
+
   const processed = { upsertedDocs: 0, upsertedVectors: 0, deletedIds: 0 };
-  // 跨篇聚合结构声明在 try 外（catch 报告进度用；错误早于聚合时保持空数组）
+  // 聚合结构声明在 try 外（catch 报告进度/游标用；错误早于聚合时保持空数组）
   const docSpans: Array<{ u: (typeof upserts)[number]; start: number; count: number }> = [];
   const allTexts: string[] = [];
+  let deletesFullyConsumed = false; // 失败回写游标时决定 deletes 是否保留（未全消费则原样保留）
 
   try {
-    // 1. 先删后插（顺序契约同 wiki：缩容剪枝的旧 id 段与同文章新 id 段重叠，先插后删会误删新向量）
+    // 1. deletes 先行一次性全消费（先删后插顺序契约同 wiki：缩容剪枝的旧 id 段与同文章
+    //    新 id 段重叠，先插后删会误删新向量；量小，一次性全消费不占分片预算）
     for (const d of deletes) {
       const ids = chunkIds(`article:${d.slug}`, d.chunkCount);
       for (let i = 0; i < ids.length; i += DELETE_BATCH) {
@@ -302,11 +346,12 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
         processed.deletedIds += batch.length;
       }
     }
+    deletesFullyConsumed = true;
 
-    // 2. 跨篇聚合 texts：全部 upserts 的 texts 顺序拼接 + 每篇的全局区间
+    // 2. 本片跨篇聚合 texts：顺序拼接 + 每篇的全局区间
     //    （逐篇 embed 是首轮线上实测的翻车点，见函数头注释）
     let spanCursor = 0;
-    for (const u of upserts) {
+    for (const u of slice) {
       const texts = Array.isArray(u.texts) ? u.texts : [];
       docSpans.push({ u, start: spanCursor, count: texts.length });
       for (const t of texts) allTexts.push(t);
@@ -355,24 +400,57 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
       await env.VECTORIZE.upsert(batch);
       processed.upsertedVectors += batch.length;
     }
-    processed.upsertedDocs = upserts.length;
+    processed.upsertedDocs = slice.length;
   } catch (err) {
-    // 部分失败（含 embed 批次中途遇 50-subrequest 上限类错误）：保留 delta 下轮继续。
-    // embed 阶段失败 → 本轮 0 向量入库；upsert 阶段失败 → 已写批次保留（幂等覆盖同 id）。
-    // upsertedDocs = 区间被已写向量完全覆盖的篇数（向量按文档序组装，可用全局计数推断）
+    // 部分失败（含 embed 批次中途遇 50-subrequest 上限类错误）→ 游标回写后 ok:false 保留待续。
+    // embed 阶段失败 → 本轮 0 向量入库（聚合语义：embed 全部完成才 upsert）；upsert 阶段
+    // 失败 → 已写批次保留（幂等覆盖同 id）。delta 重写为「本片未完成篇 + 未消费 rest」
+    // （已成功篇摘除——重跑不重复消费）；deletes 未全消费则原样保留（全消费则摘除）。
+    const undoneDocs = docSpans.filter(s => s.start + s.count > processed.upsertedVectors).map(s => s.u);
+    const carryUpserts = [...undoneDocs, ...rest];
+    const carryDeletes = deletesFullyConsumed ? [] : deletes;
+    let rewriteNote = '';
+    try {
+      await env.R2.put(
+        deltaKey,
+        JSON.stringify({ generatedAt: delta.generatedAt, upserts: carryUpserts, deletes: carryDeletes }, null, 2),
+        { httpMetadata: { contentType: 'application/json' } },
+      );
+    } catch (putErr) {
+      // 回写失败：delta 原样保留 → 下轮整片重试（upsert 同 id 覆盖，幂等无害）
+      rewriteNote = `；游标回写失败（delta 原样保留，下轮整片重试幂等）: ${putErr}`;
+    }
     const upsertedDocs = docSpans.filter(s => s.start + s.count <= processed.upsertedVectors).length;
     return {
       ok: false,
-      error: String(err),
-      upserts: upserts.length,
+      error: `${String(err)}${rewriteNote}`,
+      upserts: slice.length,
       deletes: deletes.length,
       vectors: processed.upsertedVectors,
+      consumedVectors: processed.upsertedVectors,
+      remaining: carryUpserts.length,
       processed: { upsertedDocs, upsertedVectors: processed.upsertedVectors, deletedIds: processed.deletedIds },
     };
   }
 
-  // 6. 全部成功：消费完毕，清空 delta
-  await env.R2.delete(deltaKey);
-  console.log(`[article-reindex] 完成: upserts=${upserts.length} docs / ${processed.upsertedVectors} vectors (embed ${Math.ceil(allTexts.length / EMBED_BATCH)} 批 × 并发${EMBED_CONCURRENCY}), deletes=${deletes.length} entries / ${processed.deletedIds} ids`);
-  return { ok: true, upserts: upserts.length, deletes: deletes.length, vectors: processed.upsertedVectors };
+  // 6. 游标续传：全部消费完 → 删 delta（remaining=0）；否则重写 delta 为剩余部分
+  //    （deletes 已全消费置空），workflow 循环按 remaining 驱动下一片
+  if (rest.length === 0) {
+    await env.R2.delete(deltaKey);
+  } else {
+    await env.R2.put(
+      deltaKey,
+      JSON.stringify({ generatedAt: delta.generatedAt, upserts: rest, deletes: [] }, null, 2),
+      { httpMetadata: { contentType: 'application/json' } },
+    );
+  }
+  console.log(`[article-reindex] 片消费完成: 本片 ${slice.length} 篇 / ${sliceChunks} 块 (embed ${Math.ceil(sliceChunks / EMBED_BATCH)} 批 × 并发${EMBED_CONCURRENCY}), deletes=${deletes.length} entries / ${processed.deletedIds} ids, 剩余 ${rest.length} 篇`);
+  return {
+    ok: true,
+    upserts: slice.length,
+    deletes: deletes.length,
+    vectors: processed.upsertedVectors,
+    consumedVectors: processed.upsertedVectors,
+    remaining: rest.length,
+  };
 }

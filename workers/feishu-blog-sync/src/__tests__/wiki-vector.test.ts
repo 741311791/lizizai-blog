@@ -5,11 +5,14 @@
  * embed 失败重试 1 次、部分失败保留 delta（幂等重跑前提）、delta 缺失/空/脏文件
  * 分支、向量 metadata 契约（slug/title/path/nodeToken/chunkIdx）。
  *
- * article 线（11–19，12-22 Phase 2）：texts 内嵌消费（跨篇聚合 + 全局分批 ≤64 + 并发 3
+ * article 线（11–22，12-22 Phase 2）：texts 内嵌消费（跨篇聚合 + 全局分批 ≤64 + 并发 3
  * worker 池——embed 调用次数 == ceil(总块数/64) 而非篇数，259 篇逐篇 embed 的线上翻车
  * 回归锚）、全局序号→批次/批内映射对位（不串位）、article: id（篇内序号与 delete 段
  * 对齐）、type metadata、先删后插、删除尖峰保险丝（>300 拒绝 / 300 放行）、embed 阶段
- * 失败 0 向量入库 / upsert 阶段部分失败进度上报、双 delta 线互不干扰。
+ * 失败 0 向量入库 / upsert 阶段部分失败进度上报、双 delta 线互不干扰；
+ * 分片消费协议（二轮线上实测教训：3100+ 块语料聚合修复后仍 Too many subrequests——
+ * SLICE_CHUNK_BUDGET=1500 切片 + 游标续传）：259 篇实测规模 3 片消费完、单篇超预算
+ * 独占片、失败回写「本片未完成篇 + 未消费 rest」且已成功篇不重复（幂等续传）。
  *
  * 运行: npx tsx src/__tests__/wiki-vector.test.ts
  */
@@ -18,6 +21,7 @@ import {
   chunkIds,
   reindexArticleVectors,
   reindexWikiVectors,
+  type ArticleReindexResult,
   type ReindexEnv,
   type WikiChunk,
   type WikiVectorDelta,
@@ -315,6 +319,7 @@ async function articleTests() {
     const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
 
     assert(res.ok === true && res.upserts === 3 && res.deletes === 1 && res.vectors === 5, `11a. 结果计数 ok/upserts=3/deletes=1/vectors=5，实际 ${JSON.stringify(res)}`);
+    assert(res.remaining === 0 && res.consumedVectors === 5, `11a2. 分片协议字段：全量消费完 remaining=0 / consumedVectors=5，实际 ${res.remaining}/${res.consumedVectors}`);
     assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([5]), `11b. 跨篇聚合：embed 调用次数 == ceil(5/64)=1（5 条一批，而非逐篇 [3,2]），实际 ${JSON.stringify(mAI.embedCalls)}`);
     assert(mAI.maxInFlight() === 1, `11c. 单批 → 1 个 worker（min(并发3, 批数1)），实际 ${mAI.maxInFlight()}`);
     assert(mV.ops.length === 2 && mV.ops[0].op === 'delete' && mV.ops[1].op === 'upsert', `11d. 先删后插，实际 ${JSON.stringify(mV.ops.map(o => o.op))}`);
@@ -349,6 +354,7 @@ async function articleTests() {
     const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
 
     assert(res.ok && res.vectors === 130, `12a. 130 向量全部写入，实际 ${JSON.stringify(res)}`);
+    assert(res.remaining === 0 && res.consumedVectors === 130, `12a2. 分片协议字段 remaining=0 / consumedVectors=130，实际 ${res.remaining}/${res.consumedVectors}`);
     assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([64, 64, 2]), `12b. 全局分批 64/64/2（批次数=ceil(130/64)=3，与篇数 2 无关），实际 ${JSON.stringify(mAI.embedCalls)}`);
     assert(mAI.maxInFlight() === 3, `12c. 并发 3（子请求总数不变，墙钟÷3），实际 ${mAI.maxInFlight()}`);
     assert(mV.ops.length === 1 && mV.ops[0].ids.length === 130, `12d. upsert 单请求 130 条（≤500 不再拆），实际 ${mV.ops.length} 次`);
@@ -373,7 +379,7 @@ async function articleTests() {
     const mV = mockVectorize();
     const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
 
-    assert(res.ok && res.vectors === 100, `12h. 100 向量全部写入，实际 ${JSON.stringify(res)}`);
+    assert(res.ok && res.vectors === 100 && res.remaining === 0, `12h. 100 向量全部写入（单片吃完 remaining=0），实际 ${JSON.stringify(res)}`);
     assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([64, 36]), `12i. embed 调用 2 次 == ceil(100/64)（≠ 篇数 10——259 篇=259 次子请求翻车点的回归锚），实际 ${JSON.stringify(mAI.embedCalls)}`);
     assert(mAI.maxInFlight() === 2, `12j. 2 批 → 并发峰值 2，实际 ${mAI.maxInFlight()}`);
     assert(mV.vectors.get('article:post-9#9').values[1] === 35, `12k. 末篇末块 ← g=99 批1#35（100 篇序聚合对位），实际 ${JSON.stringify(mV.vectors.get('article:post-9#9').values)}`);
@@ -406,6 +412,7 @@ async function articleTests() {
     assert(res.deletes === 301, `14b. 报告拒绝的 delete 条目数，实际 ${res.deletes}`);
     assert(store.has(ARTICLE_DELTA_KEY), '14c. delta 保留（下轮/人工确认后重试）');
     assert(mV.ops.length === 0, '14d. 未产生任何向量操作');
+    assert(res.remaining === 0, `14e. 保险丝拒绝时 remaining=0（本 delta 无 upsert 待续），实际 ${res.remaining}`);
   }
 
   // 15. deletes=300 恰在阈值内：正常消费（>300 才拒绝）
@@ -440,6 +447,9 @@ async function articleTests() {
     assert(store.has(ARTICLE_DELTA_KEY), '16c. 部分失败保留 delta（下轮重试幂等）');
     assert(mV.vectors.size === 0, `16d. 库中无本轮向量（聚合后 embed 先于 upsert 全量完成），实际 ${mV.vectors.size}`);
     assert(mV.ops.length === 0, '16e. 未进入 upsert 阶段');
+    assert(res.remaining === 2, `16f. 失败侧 remaining=2（两篇均未完成待续），实际 ${res.remaining}`);
+    const carry16 = JSON.parse(store.get(ARTICLE_DELTA_KEY)!);
+    assert(carry16.upserts.length === 2 && carry16.upserts[0].slug === 'good-post' && carry16.upserts[1].slug === 'bad-post' && carry16.deletes.length === 0, `16g. 游标回写=未完成全部（原文保留待续），实际 ${JSON.stringify(carry16.upserts.map((u: any) => u.slug))}`);
   }
 
   // 16b. upsert 阶段部分失败：已写批次保留并计入 processed（区间完整覆盖的篇），delta 保留
@@ -459,6 +469,16 @@ async function articleTests() {
     assert(res.processed?.upsertedDocs === 1, `16h. 仅区间被完全覆盖的篇计 docs（A 0..299 ⊆ 500；B 300..599 ⊄），实际 ${JSON.stringify(res.processed)}`);
     assert(store.has(ARTICLE_DELTA_KEY), '16i. delta 保留');
     assert(mV.vectors.size === 500, `16j. 已写 500 向量在库（重跑同 id 覆盖幂等），实际 ${mV.vectors.size}`);
+    assert(res.remaining === 1, `16k. upsert 部分失败 remaining=1，实际 ${res.remaining}`);
+    const carry16b = JSON.parse(store.get(ARTICLE_DELTA_KEY)!);
+    assert(carry16b.upserts.length === 1 && carry16b.upserts[0].slug === 'post-b' && carry16b.deletes.length === 0, `16l. 游标回写：已成功篇 A 摘除、未完成篇 B 保留，实际 ${JSON.stringify(carry16b.upserts.map((u: any) => u.slug))}`);
+
+    // 续传轮（幂等）：只消费 post-b，A 不重复
+    const mV2 = mockVectorize();
+    const res2 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV2.binding));
+    assert(res2.ok === true && res2.upserts === 1 && res2.vectors === 300 && res2.remaining === 0, `16m. 续传轮只消费 B（300 向量）并清空 delta，实际 ${JSON.stringify(res2)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '16n. 续传完成 delta 删除');
+    assert(mV2.vectors.has('article:post-b#299') && !mV2.vectors.has('article:post-a#0'), '16o. 续传轮只写 B（A 不重复消费）');
   }
 
   // 17. delta 不存在 → 空转返回；空 delta（脏文件）→ 清掉
@@ -504,6 +524,92 @@ async function articleTests() {
     assert(articleRes.ok && articleRes.upserts === 1, `19d. article 线正常消费，实际 ${JSON.stringify(articleRes)}`);
     assert(!store.has(ARTICLE_DELTA_KEY), '19e. article delta 已消费');
     assert(mV2.vectors.has('article:post-x#0') && !mV2.vectors.has('nw#0'), '19f. 命名空间隔离：article 向量带前缀，wiki id 不混入');
+  }
+
+  console.log('\n── 测试: reindexArticleVectors() 分片消费协议（实测规模切片 / 单篇独占片 / 游标续传失败幂等） ──\n');
+
+  // 20. 实测规模切片：259 篇 × 12 块 = 3108 块（线上真实量级）→ 3 片（125/125/9）
+  //     连续消费至 remaining=0；每片 ≤ SLICE_CHUNK_BUDGET 预算；末片删 delta
+  {
+    const { store, r2 } = mockR2();
+    const docs = Array.from({ length: 259 }, (_, d) => ({
+      slug: `daily-${d}`, title: `日报${d}`, category: 'ai-daily', chunkCount: 12,
+      texts: Array.from({ length: 12 }, (_, i) => `p${d}c${i}`),
+    }));
+    putArticleDelta(store, { upserts: docs });
+
+    const mV = mockVectorize(); // 跨轮共享向量表（模拟同一 Vectorize 索引）
+    const results: ArticleReindexResult[] = [];
+    while (store.has(ARTICLE_DELTA_KEY) && results.length < 6) {
+      results.push(await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding)));
+    }
+
+    assert(results.length === 3, `20a. 3108 块 → 3 片消费完，实际 ${results.length} 轮`);
+    assert(results[0].ok && results[0].upserts === 125 && results[0].vectors === 1500 && results[0].remaining === 134, `20b. 片1 ≤ 预算（恰好 1500 块）+ remaining=134，实际 ${JSON.stringify(results[0])}`);
+    assert(results[1].ok && results[1].upserts === 125 && results[1].vectors === 1500 && results[1].remaining === 9, `20c. 片2 ≤ 预算 + remaining=9，实际 ${JSON.stringify(results[1])}`);
+    assert(results[2].ok && results[2].upserts === 9 && results[2].vectors === 108 && results[2].remaining === 0, `20d. 末片 9 篇 → remaining=0，实际 ${JSON.stringify(results[2])}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '20e. 全部消费完 delta 删除');
+    assert(mV.vectors.size === 3108, `20f. 259 篇 × 12 = 3108 向量全量入库，实际 ${mV.vectors.size}`);
+    assert(mV.vectors.has('article:daily-0#11') && mV.vectors.has('article:daily-258#11') && mV.vectors.has('article:daily-124#11'), '20g. 首篇/片界/末篇向量都在');
+    // 单请求子请求核算锚：片1 embed 批次 ceil(1500/64)=24（+固定开销 <50 上限）
+    assert(mV.vectors.get('article:daily-124#0').metadata.slug === 'daily-124', '20h. 片界后首篇 metadata 正确');
+  }
+
+  // 21. 单篇超预算独占片：A 1600 块（>1500）+ B 100 块 → 片1=[A] 独占、片2=[B]
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      upserts: [
+        { slug: 'huge-post', title: '超长文章', category: 'notes', chunkCount: 1600, texts: Array.from({ length: 1600 }, (_, i) => `h${i}`) },
+        { slug: 'post-b', title: '文章B', category: 'notes', chunkCount: 100, texts: Array.from({ length: 100 }, (_, i) => `b${i}`) },
+      ],
+    });
+    const mV = mockVectorize();
+    const r1 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r1.ok && r1.upserts === 1 && r1.vectors === 1600 && r1.remaining === 1, `21a. 超预算单篇独占一片（1600 块全量消费），实际 ${JSON.stringify(r1)}`);
+    const carry21 = JSON.parse(store.get(ARTICLE_DELTA_KEY)!);
+    assert(carry21.upserts.length === 1 && carry21.upserts[0].slug === 'post-b', `21b. 游标回写剩余 [post-b]，实际 ${JSON.stringify(carry21.upserts.map((u: any) => u.slug))}`);
+
+    const r2res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r2res.ok && r2res.upserts === 1 && r2res.vectors === 100 && r2res.remaining === 0, `21c. 片2 消费 B → remaining=0，实际 ${JSON.stringify(r2res)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '21d. delta 删除');
+    assert(mV.vectors.size === 1700, `21e. 两片合计 1700 向量，实际 ${mV.vectors.size}`);
+  }
+
+  // 22. 游标续传 × 失败：片1 成功 → 片2 upsert 中途失败（未完成篇回写）→ 重跑幂等不重复
+  {
+    const { store, r2 } = mockR2();
+    const mkDoc = (slug: string) => ({
+      slug, title: `文章${slug}`, category: 'notes', chunkCount: 800,
+      texts: Array.from({ length: 800 }, (_, i) => `${slug}${i}`),
+    });
+    putArticleDelta(store, { upserts: [mkDoc('a'), mkDoc('b'), mkDoc('c')] }); // 2400 块
+
+    const mV = mockVectorize();
+    // 轮1：片=[a]（a+b=1600>1500 → a 独占）→ 成功 → 剩余 [b,c]
+    const r1 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r1.ok && r1.upserts === 1 && r1.remaining === 2, `22a. 轮1 消费 a → remaining=2，实际 ${JSON.stringify(r1)}`);
+
+    // 轮2：片=[b]，upsert [500,300] 第 2 批失败 → ok:false，b 未完成回写
+    const failV = mockVectorize({ failUpsertAfterN: 1 });
+    const r2res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, failV.binding));
+    assert(r2res.ok === false && r2res.remaining === 2, `22b. 轮2 失败 remaining=2（b 未完成 + c 待续），实际 ${JSON.stringify(r2res)}`);
+    assert(r2res.processed?.upsertedVectors === 500, `22c. b 已写 500 向量计入进度，实际 ${JSON.stringify(r2res.processed)}`);
+    const carry22 = JSON.parse(store.get(ARTICLE_DELTA_KEY)!);
+    assert(carry22.upserts.length === 2 && carry22.upserts[0].slug === 'b' && carry22.upserts[1].slug === 'c' && carry22.deletes.length === 0, `22d. 回写=[b,c]（a 已成功摘除，b 未完成保留），实际 ${JSON.stringify(carry22.upserts.map((u: any) => u.slug))}`);
+    assert(mV.vectors.size + failV.vectors.size === 1300, `22e. a 800 + b 500 = 1300 向量在库，实际 ${mV.vectors.size + failV.vectors.size}`);
+
+    // 轮3（健康 mock）：重跑片=[b] → 幂等补齐（a 不重复消费）
+    const r3 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r3.ok && r3.upserts === 1 && r3.vectors === 800 && r3.remaining === 1, `22f. 轮3 重跑 b → remaining=1，实际 ${JSON.stringify(r3)}`);
+
+    // 轮4：片=[c] → 完成
+    const r4 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r4.ok && r4.upserts === 1 && r4.remaining === 0, `22g. 轮4 消费 c → remaining=0，实际 ${JSON.stringify(r4)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '22h. delta 删除');
+    assert(mV.vectors.size === 2400, `22i. 三篇 2400 向量全量入库，实际 ${mV.vectors.size}`);
+    const perDoc = (p: string) => Array.from(mV.vectors.keys()).filter(k => k.startsWith(p)).length;
+    assert(perDoc('article:a#') === 800 && perDoc('article:b#') === 800 && perDoc('article:c#') === 800, `22j. 各篇 800 向量无缺失无重复，实际 ${perDoc('article:a#')}/${perDoc('article:b#')}/${perDoc('article:c#')}`);
   }
 
   console.log(`\n═══════════════════════════════`);
