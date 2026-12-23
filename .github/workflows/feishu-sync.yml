@@ -90,7 +90,7 @@ jobs:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         # 块标量：值里 "X-Sync-Token: ..." 含冒号+空格，单行 plain scalar 会被 YAML 拆成映射（js-yaml 实测报错）
         run: |
-          curl -sfS --max-time 120 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN"
+          curl -sfS --max-time 600 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN"
 
       - name: 刷新前端缓存（ISR 按需 revalidate）
         # 同步成功后通知 Vercel 清除 ISR 与数据缓存，新文章秒级可见；
