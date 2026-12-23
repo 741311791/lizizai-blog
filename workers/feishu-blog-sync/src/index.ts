@@ -5,8 +5,8 @@
  * - /health  健康检查
  * - /status  同步状态（读取 R2 中的 articles.json）
  * - /debug/feishu  调试飞书文件夹结构
- * - /wiki/reindex  消费 wiki-vector-delta.json → embed + Vectorize（SYNC_TOKEN，POST）
- * - /debug/wiki    wiki 索引/分块/向量计数核对（SYNC_TOKEN，GET）
+ * - /wiki/reindex  消费 wiki/article 双向量 delta → embed + Vectorize（SYNC_TOKEN，POST）
+ * - /debug/wiki    wiki+article 索引/分块/向量计数核对（SYNC_TOKEN，GET）
  */
 
 import { type SyncEnv, type R2Bucket } from './sync';
@@ -72,8 +72,12 @@ export default {
       });
     }
 
-    // wiki 向量 reindex（Phase 2，R3）：消费 Actions 落盘的 wiki-vector-delta.json
-    // → bge-m3 批量 embed → Vectorize upsert/deleteByIds。SYNC_TOKEN 鉴权方式照抄 /debug/feishu
+    // wiki + article 双 delta reindex（12-22 R3）：SYNC_TOKEN 鉴权方式照抄 /debug/feishu。
+    // 顺序消费：wiki 先行（存量小、常近零成本），article 后行（全量首轮 ≈30 subrequest；
+    // 免费层单请求 50 上限，两线同轮消费相加）。两侧独立成功态：一侧失败不阻塞另一侧尝试，
+    // 失败侧保留各自 delta 下轮幂等重试（一侧已成功则下轮空转近零成本）。
+    // 响应：顶层 upserts/deletes/vectors 为两线合计（向后兼容旧调用方），分侧详情在
+    // wiki / articles 字段（含各自 processed/错误详情）；任一侧失败整体 ok:false → 500
     if (url.pathname === '/wiki/reindex' && request.method === 'POST') {
       const token = request.headers.get('X-Sync-Token') || url.searchParams.get('token');
       if (token !== env.SYNC_TOKEN) {
@@ -82,11 +86,20 @@ export default {
         });
       }
 
-      const { reindexWikiVectors } = await import('./wiki-vector');
-      const result = await reindexWikiVectors(env);
-      return new Response(JSON.stringify(result), {
-        // 部分失败（ok:false）保留 delta 待下轮重试，用 500 让调用方（Actions 日志/手动 curl）可见
-        status: result.ok ? 200 : 500,
+      const { reindexWikiVectors, reindexArticleVectors } = await import('./wiki-vector');
+      const wiki = await reindexWikiVectors(env);
+      const articles = await reindexArticleVectors(env);
+      const ok = wiki.ok && articles.ok;
+      return new Response(JSON.stringify({
+        ok,
+        upserts: wiki.upserts + articles.upserts,
+        deletes: wiki.deletes + articles.deletes,
+        vectors: wiki.vectors + articles.vectors,
+        wiki,
+        articles,
+      }), {
+        // 部分失败（ok:false）保留失败侧 delta 待下轮重试，用 500 让调用方（Actions 日志/手动 curl）可见
+        status: ok ? 200 : 500,
         headers: { 'Content-Type': 'application/json', ...corsHeaders },
       });
     }
@@ -118,6 +131,28 @@ export default {
         });
       }
 
+      // article 向量分项（12-22 R6）：读 article-vector-state.json 汇总条数与块数。
+      // 对账口径（AC1）：wiki.chunkTotal + articles.chunkTotal == vectorTotal——
+      // 两线共用同一 Vectorize 索引，describe 不分命名空间，靠 state 分项做差对账
+      let articles: { stateCount: number; chunkTotal: number } = { stateCount: 0, chunkTotal: 0 };
+      let articlesError: string | undefined;
+      try {
+        const obj = await env.R2.get(`${env.R2_BASE_PATH || 'blog-data'}/article-vector-state.json`);
+        if (obj) {
+          const state = JSON.parse(new TextDecoder().decode(await obj.arrayBuffer())) as {
+            articles?: Record<string, { chunkCount?: number }>;
+          };
+          const entries = Object.values(state.articles ?? {});
+          articles = {
+            stateCount: entries.length,
+            chunkTotal: entries.reduce((sum, e) => sum + (e.chunkCount || 0), 0),
+          };
+        }
+      } catch (err) {
+        // state 缺失/损坏不拖垮整个 debug 响应（article 线可能尚未上线）
+        articlesError = String(err);
+      }
+
       // describe 失败不拖垮整个 debug 响应（本地 wrangler dev 无 binding 等场景）
       let vectorCount: number | null = null;
       let vectorError: string | undefined;
@@ -138,6 +173,8 @@ export default {
         indexNodes,
         chunkTotal,
         vectorCount,
+        articles,
+        ...(articlesError ? { articlesError } : {}),
         ...(vectorError ? { vectorError } : {}),
         ...(describeRaw ? { describeRaw } : {}),
       }, null, 2), {

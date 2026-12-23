@@ -1,15 +1,17 @@
 /**
- * Wiki 向量 reindex（worker 侧，R3）
+ * 向量 reindex（worker 侧，R3）：wiki 与 article 双 delta 消费
  *
- * Actions 同步器（wiki-sync.ts）把本轮变更写成 blog-data/wiki-vector-delta.json；
- * 本模块消费它：逐文档读 wiki/{slug}/chunks.json → Workers AI bge-m3 批量 embed
- * → Vectorize upsert / deleteByIds → 全部成功后删除 delta 文件。
+ * Actions 同步器把本轮变更写成 delta 文件，本模块消费它们：
+ * - blog-data/wiki-vector-delta.json（wiki-sync.ts 产出）：逐文档读 wiki/{slug}/chunks.json
+ *   → Workers AI bge-m3 批量 embed → Vectorize upsert / deleteByIds → 成功后删除 delta。
+ * - blog-data/article-vector-delta.json（article-vector.ts 产出，texts 内嵌）：免读
+ *   chunks.json 直接分批 embed → 向量 id 加 `article:` 命名空间前缀（reindexArticleVectors）。
  *
  * 幂等性：upsert 同 id 覆盖、deleteByIds 对不存在的 id 为 no-op（官方语义，待线上
  * 复核）——因此部分失败保留 delta 文件，下轮重跑同一 delta 收敛到同一结果。
  *
- * 顺序契约：必须先执行全部 deletes 再执行 upserts——缩容文档（重拉后块数变少）的
- * 剪枝删除 id 段与同文档新向量 id 段重叠，先插后删会误删新向量。
+ * 顺序契约：两条线都必须先执行全部 deletes 再执行 upserts——缩容文档（重拉后块数
+ * 变少）的剪枝删除 id 段与同文档新向量 id 段重叠，先插后删会误删新向量。
  *
  * 配置：wrangler.toml [ai] binding=AI + [vectorize] binding=VECTORIZE（index
  * lizizai-wiki，1024d/cosine）；零新增 secret、零新 npm 依赖（binding 类型为本地
@@ -17,6 +19,7 @@
  */
 
 import { type R2Bucket } from './sync';
+import { type ArticleVectorDeltaFile } from './article-vector';
 
 // ─── binding 最小类型（手写声明，避免对 @cloudflare/workers-types 版本的泛型面依赖） ───
 
@@ -83,6 +86,9 @@ export interface ReindexResult {
   processed?: { upsertedDocs: number; upsertedVectors: number; deletedIds: number };
 }
 
+/** reindexArticleVectors 结果（与 ReindexResult 同形：/wiki/reindex 分侧合并响应） */
+export type ArticleReindexResult = ReindexResult;
+
 // 批量上限（官方建议值/保守值；Workers AI 单请求批量与 Vectorize 单次 upsert 上限
 // 待线上实测确认后可调大，见任务 research §7 与 design.md §9）：
 // - embed 单请求 64 条
@@ -119,10 +125,10 @@ async function embedBatch(ai: AiBinding, texts: string[]): Promise<number[][]> {
 }
 
 /** 读并解析 delta 文件；不存在返回 null（无待处理变更）。解析失败抛错由调用方兜底 */
-async function loadDelta(r2: R2Bucket, key: string): Promise<WikiVectorDelta | null> {
+async function loadDelta<T>(r2: R2Bucket, key: string): Promise<T | null> {
   const obj = await r2.get(key);
   if (!obj) return null;
-  return JSON.parse(new TextDecoder().decode(await obj.arrayBuffer())) as WikiVectorDelta;
+  return JSON.parse(new TextDecoder().decode(await obj.arrayBuffer())) as T;
 }
 
 /**
@@ -136,7 +142,7 @@ export async function reindexWikiVectors(env: ReindexEnv): Promise<ReindexResult
 
   let delta: WikiVectorDelta | null;
   try {
-    delta = await loadDelta(env.R2, deltaKey);
+    delta = await loadDelta<WikiVectorDelta>(env.R2, deltaKey);
   } catch (err) {
     return { ok: false, error: `delta 读取/解析失败（保留待排查）: ${err}`, upserts: 0, deletes: 0, vectors: 0 };
   }
@@ -209,5 +215,115 @@ export async function reindexWikiVectors(env: ReindexEnv): Promise<ReindexResult
   // 3. 全部成功：消费完毕，清空 delta
   await env.R2.delete(deltaKey);
   console.log(`[wiki-reindex] 完成: upserts=${upserts.length} docs / ${processed.upsertedVectors} vectors, deletes=${deletes.length} entries / ${processed.deletedIds} ids`);
+  return { ok: true, upserts: upserts.length, deletes: deletes.length, vectors: processed.upsertedVectors };
+}
+
+// ─── article 向量消费（12-22 全站向量化 R3：消费 article-vector-delta.json，texts 内嵌） ───
+
+/**
+ * article delta 删除尖峰保险丝（防御纵深，Actions 侧 50% 断路器之外的第二道闸）：
+ * 257 篇总量下单轮正常删除不可能超过该值；超过视为语料/state 异常（如 articles.json
+ * 读取损坏被按空语料误判全量消失），拒绝消费 article 部分，delta 保留待人工确认。
+ * 与 wiki 消费互不影响（分侧独立成功态）。
+ */
+const ARTICLE_DELETE_SPIKE = 300;
+
+/**
+ * 消费 article-vector-delta.json：先删后插 → 全部成功删 delta 返回计数；任何失败保留
+ * delta 返回 ok:false（HTTP 侧映射 500），processed 带已完成进度。重跑同一 delta 幂等。
+ *
+ * 与 reindexWikiVectors 的差异：
+ * - upsert 文本直接取 delta 内嵌 texts，不读 chunks.json（Actions 侧已内嵌——免费层
+ *   50 subrequest/请求约束的解法：全量首轮 257 篇 ≈ 1500 块 → ~24 embed 批 + ~3 upsert 批
+ *   + 2 次 R2 读写 ≈ 30 subrequests）
+ * - 向量 id 加 `article:` 命名空间前缀（`article:{slug}#{idx}`，slug 已 slugify 不含 `#`，
+ *   与 wiki `{nodeToken}#{idx}` 隔离；wiki 向量不迁移，搜索端按 metadata type 分流、缺省判 wiki）
+ * - metadata = {type:'article', slug, title, category}（搜索响应透传 category 做分类徽标）
+ */
+export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleReindexResult> {
+  const base = env.R2_BASE_PATH || 'blog-data';
+  const deltaKey = `${base}/article-vector-delta.json`;
+
+  let delta: ArticleVectorDeltaFile | null;
+  try {
+    delta = await loadDelta<ArticleVectorDeltaFile>(env.R2, deltaKey);
+  } catch (err) {
+    return { ok: false, error: `article delta 读取/解析失败（保留待排查）: ${err}`, upserts: 0, deletes: 0, vectors: 0 };
+  }
+  if (!delta) return { ok: true, upserts: 0, deletes: 0, vectors: 0 };
+
+  const upserts = delta.upserts ?? [];
+  const deletes = delta.deletes ?? [];
+  if (upserts.length === 0 && deletes.length === 0) {
+    await env.R2.delete(deltaKey); // 空 delta 是脏文件：顺手清掉（同 wiki 语义）
+    return { ok: true, upserts: 0, deletes: 0, vectors: 0 };
+  }
+
+  // 删除尖峰保险丝：超限拒绝消费（delta 保留，wiki 消费不受影响）
+  if (deletes.length > ARTICLE_DELETE_SPIKE) {
+    return {
+      ok: false,
+      error: `article delta deletes=${deletes.length} 超过删除尖峰保险丝（>${ARTICLE_DELETE_SPIKE}），疑似语料/state 异常，拒绝消费；delta 保留待人工确认`,
+      upserts: upserts.length,
+      deletes: deletes.length,
+      vectors: 0,
+    };
+  }
+
+  const processed = { upsertedDocs: 0, upsertedVectors: 0, deletedIds: 0 };
+
+  try {
+    // 1. 先删后插（顺序契约同 wiki：缩容剪枝的旧 id 段与同文章新 id 段重叠，先插后删会误删新向量）
+    for (const d of deletes) {
+      const ids = chunkIds(`article:${d.slug}`, d.chunkCount);
+      for (let i = 0; i < ids.length; i += DELETE_BATCH) {
+        const batch = ids.slice(i, i + DELETE_BATCH);
+        await env.VECTORIZE.deleteByIds(batch);
+        processed.deletedIds += batch.length;
+      }
+    }
+
+    // 2. 逐篇消费内嵌 texts：分批 embed（复用 ≤64/批 + 重试）→ 组装向量 → 分批 upsert（≤500/批）
+    for (const u of upserts) {
+      const texts = Array.isArray(u.texts) ? u.texts : [];
+      const vectors: VectorizeVector[] = [];
+      for (let i = 0; i < texts.length; i += EMBED_BATCH) {
+        const batch = texts.slice(i, i + EMBED_BATCH);
+        const embeddings = await embedBatch(env.AI, batch);
+        batch.forEach((_, j) => {
+          vectors.push({
+            id: `article:${u.slug}#${i + j}`, // idx 为全篇块序号，与删除 id 段 0..n-1 对齐
+            values: embeddings[j],
+            metadata: {
+              type: 'article',
+              slug: u.slug,
+              title: u.title,
+              category: u.category,
+            },
+          });
+        });
+      }
+
+      for (let i = 0; i < vectors.length; i += UPSERT_BATCH) {
+        await env.VECTORIZE.upsert(vectors.slice(i, i + UPSERT_BATCH));
+      }
+      processed.upsertedDocs++;
+      processed.upsertedVectors += vectors.length;
+    }
+  } catch (err) {
+    // 部分失败（含 embed 批次中途遇 50-subrequest 上限类错误）：保留 delta 下轮继续，报告进度
+    return {
+      ok: false,
+      error: String(err),
+      upserts: upserts.length,
+      deletes: deletes.length,
+      vectors: processed.upsertedVectors,
+      processed,
+    };
+  }
+
+  // 3. 全部成功：消费完毕，清空 delta
+  await env.R2.delete(deltaKey);
+  console.log(`[article-reindex] 完成: upserts=${upserts.length} docs / ${processed.upsertedVectors} vectors, deletes=${deletes.length} entries / ${processed.deletedIds} ids`);
   return { ok: true, upserts: upserts.length, deletes: deletes.length, vectors: processed.upsertedVectors };
 }

@@ -1,16 +1,20 @@
 /**
- * Wiki 语义搜索查询端点（worker 侧，R5，Phase 3）
+ * 全站语义搜索查询端点（worker 侧，R4；原 wiki 搜索的统一扩展）
  *
  * GET /wiki/search?q=&lang=zh（公开，无需 SYNC_TOKEN）：
- *   校验/限流 → embed(query) → Vectorize topK → 按 slug 去重取最高分块
- *   → R2 chunks.json 取片段 → {query, results[], total}
+ *   校验/限流 → embed(query) → Vectorize topK（混合语料 topK 20）
+ *   → 按 metadata type 分流（article / 缺省=wiki，wiki 向量不迁移）
+ *   → 合并为单一 results 按 score 降序（去重 key = type:slug，命名空间隔离）
+ *   → R2 chunks.json 取片段（wiki 与 article 各自路径）→ {query, results[], total}
  *
  * 与 reindex（wiki-vector.ts）共享 binding 与向量契约：
- *   向量 id = {nodeToken}#{chunkIdx}，metadata = {slug,title,path,nodeToken,chunkIdx}（path 为 " › " join 的字符串）。
+ *   wiki： id = {nodeToken}#{chunkIdx}，metadata = {slug,title,path,nodeToken,chunkIdx}（path 为 " › " join 的字符串）
+ *   article： id = article:{slug}#{chunkIdx}，metadata = {type:'article',slug,title,category}
  *
  * 线上未验证点（实现时保守处理，报告已标注）：
  *   - query + returnMetadata:'all' 的实际返回形状 → metadata 缺失时按 id 解析
- *     nodeToken/chunkIdx，从 wiki.json 重建 title/path/slug 兜底（单次 R2 读）。
+ *     nodeToken/chunkIdx，从 wiki.json 重建 title/path/slug 兜底（单次 R2 读；
+ *     仅 wiki 命名空间可重建，article 向量缺 metadata 时丢弃）。
  *
  * CORS：白名单（生产域 + 本地 dev），预检 OPTIONS 204。
  * 限流：per-IP 内存令牌桶（isolate 级，简单防刷；重启/换 isolate 即重置——MVP 可接受）。
@@ -29,7 +33,7 @@ export interface WikiSearchEnv {
 // ─── 常量 ───
 
 const EMBED_MODEL = '@cf/baai/bge-m3';
-const TOP_K = 8;
+const TOP_K = 20; // 混合语料（article+wiki）候选池（12-22 R4；免费层 query 维度月额充裕）
 const MIN_SCORE = 0.2; // 低分过滤：防无关命中；全被过滤则返回空数组（不为凑数放宽）
 const SNIPPET_LEN = 120;
 const MIN_QUERY_LEN = 2;
@@ -87,19 +91,67 @@ function checkRateLimit(ip: string): boolean {
 
 // ─── 响应契约 ───
 
+/** 命中来源类型：article / wiki（旧 wiki 向量 metadata 无 type，缺省判 wiki——wiki 不迁移） */
+export type SearchHitType = 'article' | 'wiki';
+
 export interface WikiSearchResult {
   slug: string;
   title: string;
-  path: string; // " › " join 的面包屑字符串（与向量 metadata 契约一致）
+  path: string; // " › " join 的面包屑字符串（wiki 契约）；article 无面包屑，置空串
   snippet: string;
   score: number; // 保留 4 位小数
-  url: string; // /{lang}/wiki/{slug}
+  url: string; // 按 type 路由：article → /{lang}/article/{slug}，wiki → /{lang}/wiki/{slug}
+  type: SearchHitType;
+  category?: string; // article 专用：分类 slug（前端分类徽标）；wiki 结果不带此字段
 }
 
 export interface WikiSearchResponse {
   query: string;
   results: WikiSearchResult[];
   total: number;
+}
+
+// ─── 分流 / 合并纯函数（导出供单测；R4 混排的核心规则收敛于此） ───
+
+/** 按 type 生成跳转 url：article → /{lang}/article/{slug}，wiki → /{lang}/wiki/{slug} */
+export function resultUrl(lang: string, type: SearchHitType, slug: string): string {
+  return `/${lang}/${type === 'article' ? 'article' : 'wiki'}/${slug}`;
+}
+
+/** 去重 key：type:slug——article slug 与 wiki slug 可能撞名，必须按命名空间隔离 */
+export function hitDedupeKey(type: SearchHitType, slug: string): string {
+  return `${type}:${slug}`;
+}
+
+/** 从向量 id 尾段解析 chunk 下标（metadata 无 chunkIdx 时的兜底，article 契约即走此路径） */
+export function chunkIdxFromId(id: string): number {
+  const hashIdx = id.lastIndexOf('#');
+  if (hashIdx <= 0) return -1;
+  const idx = Number.parseInt(id.slice(hashIdx + 1), 10);
+  return Number.isFinite(idx) ? idx : -1;
+}
+
+/** 解析后的单条命中（内部路由结构；导出供单测构造） */
+export interface ResolvedHit {
+  slug: string;
+  title: string;
+  path: string;
+  nodeToken: string;
+  chunkIdx: number;
+  score: number;
+  type: SearchHitType;
+  category?: string;
+}
+
+/** 合并去重排序（纯函数）：按 type:slug 去重取最高分 → 单一列表按 score 降序（不分组） */
+export function mergeDedupeHits(hits: ResolvedHit[]): ResolvedHit[] {
+  const byKey = new Map<string, ResolvedHit>();
+  for (const hit of hits) {
+    const key = hitDedupeKey(hit.type, hit.slug);
+    const prev = byKey.get(key);
+    if (!prev || hit.score > prev.score) byKey.set(key, hit);
+  }
+  return Array.from(byKey.values()).sort((a, b) => b.score - a.score);
 }
 
 // ─── 内部工具 ───
@@ -139,18 +191,10 @@ async function embedQuery(ai: AiBinding, q: string): Promise<number[]> {
   return vector;
 }
 
-interface ResolvedHit {
-  slug: string;
-  title: string;
-  path: string;
-  nodeToken: string;
-  chunkIdx: number;
-  score: number;
-}
-
 /**
  * 从单条命中解析出路由所需字段。metadata 优先（省 R2 读）；
- * metadata 缺失时按 id `{nodeToken}#{chunkIdx}` 解析并从 wiki.json 兜底重建。
+ * metadata 缺失时按 id 尾段解析并从 wiki.json 兜底重建（仅 wiki 命名空间）。
+ * type 分流（R4）：metadata.type === 'article' → article；其余（含无 metadata）→ wiki。
  */
 async function resolveHit(
   match: { id: string; score: number; metadata?: Record<string, string | number | boolean> },
@@ -159,24 +203,34 @@ async function resolveHit(
 ): Promise<ResolvedHit | null> {
   const score = typeof match.score === 'number' ? match.score : 0;
   const meta = match.metadata;
+  const type: SearchHitType = meta?.type === 'article' ? 'article' : 'wiki';
 
   if (meta && typeof meta.slug === 'string' && meta.slug) {
-    return {
+    const hit: ResolvedHit = {
       slug: meta.slug,
       title: typeof meta.title === 'string' ? meta.title : meta.slug,
       path: typeof meta.path === 'string' ? meta.path : '',
       nodeToken: typeof meta.nodeToken === 'string' ? meta.nodeToken : '',
       chunkIdx: typeof meta.chunkIdx === 'number' ? meta.chunkIdx : -1,
       score,
+      type,
     };
+    if (type === 'article') {
+      // article 契约：metadata = {type,slug,title,category}（无 chunkIdx/path/nodeToken）
+      // chunkIdx 从向量 id `article:{slug}#{idx}` 兜底解析（snippet 定位用）
+      hit.category = typeof meta.category === 'string' && meta.category ? meta.category : undefined;
+      if (hit.chunkIdx < 0) hit.chunkIdx = chunkIdxFromId(match.id);
+    }
+    return hit;
   }
 
-  // 兜底：id 解析 + wiki.json 重建（nodeToken → 节点）
+  // 兜底：id 解析 + wiki.json 重建（nodeToken → 节点）。
+  // article 向量缺 metadata 时 nodeToken 解析出 "article:xxx"，wiki.json 查不到 → 丢弃
   const hashIdx = match.id.lastIndexOf('#');
   if (hashIdx <= 0) return null;
   const nodeToken = match.id.slice(0, hashIdx);
-  const chunkIdx = Number.parseInt(match.id.slice(hashIdx + 1), 10);
-  if (!Number.isFinite(chunkIdx)) return null;
+  const chunkIdx = chunkIdxFromId(match.id);
+  if (chunkIdx < 0) return null;
 
   let index: { nodes?: Array<{ nodeToken: string; slug: string; title: string; path?: string[] }> } | null;
   try {
@@ -194,15 +248,24 @@ async function resolveHit(
     nodeToken,
     chunkIdx,
     score,
+    type: 'wiki',
   };
 }
 
-/** 读 chunks.json 取目标块文本前 ~120 字；失败返回空串（不阻塞结果） */
-async function fetchSnippet(env: WikiSearchEnv, base: string, slug: string, chunkIdx: number): Promise<string> {
+/**
+ * 读 chunks.json 取目标块（命中分块优先，缺失退首块）文本前 ~120 字；失败返回空串
+ * （不阻塞结果）。路径按 type 分流：wiki → wiki/{slug}/，article → articles/{category}/{slug}/
+ * （路径含 category 段；category 缺失无法定位，置空）。
+ */
+async function fetchSnippet(env: WikiSearchEnv, base: string, hit: ResolvedHit): Promise<string> {
   try {
-    const data = await readR2Json<{ chunks?: WikiChunk[] }>(env.R2, `${base}/wiki/${slug}/chunks.json`);
+    const key = hit.type === 'article'
+      ? (hit.category ? `${base}/articles/${hit.category}/${hit.slug}/chunks.json` : '')
+      : `${base}/wiki/${hit.slug}/chunks.json`;
+    if (!key) return '';
+    const data = await readR2Json<{ chunks?: WikiChunk[] }>(env.R2, key);
     const chunks = data?.chunks ?? [];
-    const chunk = (chunkIdx >= 0 ? chunks.find(c => c.idx === chunkIdx) : undefined) ?? chunks[0];
+    const chunk = (hit.chunkIdx >= 0 ? chunks.find(c => c.idx === hit.chunkIdx) : undefined) ?? chunks[0];
     if (!chunk?.text) return '';
     return chunk.text.slice(0, SNIPPET_LEN);
   } catch {
@@ -275,32 +338,35 @@ export async function handleWikiSearch(request: Request, env: WikiSearchEnv): Pr
   const filtered = resolved
     .filter((h): h is ResolvedHit => h !== null && h.score >= MIN_SCORE);
 
-  // 按 slug 去重取最高分（一篇文档只出一条）
-  const bySlug = new Map<string, ResolvedHit>();
-  for (const hit of filtered) {
-    const prev = bySlug.get(hit.slug);
-    if (!prev || hit.score > prev.score) bySlug.set(hit.slug, hit);
-  }
-  const deduped = Array.from(bySlug.values()).sort((a, b) => b.score - a.score);
+  // 合并混排（R4）：article + wiki 单一列表按 score 降序（不分组）；
+  // 去重 key = type:slug（article 与 wiki slug 可能撞名）
+  const deduped = mergeDedupeHits(filtered);
 
   // 全被过滤 → 空数组（不为凑数放宽）
   if (deduped.length === 0) {
     return json({ query: q, results: [], total: 0 } satisfies WikiSearchResponse, 200, cors);
   }
 
-  // 片段并行组装（单个失败 snippet 置空，不阻塞）
+  // 片段并行组装（按 type 各自路径取 chunks.json；单个失败 snippet 置空，不阻塞）
   const snippetResults = await Promise.allSettled(
-    deduped.map(hit => fetchSnippet(env, base, hit.slug, hit.chunkIdx))
+    deduped.map(hit => fetchSnippet(env, base, hit))
   );
 
-  const results: WikiSearchResult[] = deduped.map((hit, i) => ({
-    slug: hit.slug,
-    title: hit.title,
-    path: hit.path,
-    snippet: snippetResults[i].status === 'fulfilled' ? (snippetResults[i] as PromiseFulfilledResult<string>).value : '',
-    score: Math.round(hit.score * 10000) / 10000,
-    url: `/${lang}/wiki/${hit.slug}`,
-  }));
+  const results: WikiSearchResult[] = deduped.map((hit, i) => {
+    const snippet = snippetResults[i].status === 'fulfilled' ? (snippetResults[i] as PromiseFulfilledResult<string>).value : '';
+    const item: WikiSearchResult = {
+      slug: hit.slug,
+      title: hit.title,
+      path: hit.path,
+      snippet,
+      score: Math.round(hit.score * 10000) / 10000,
+      url: resultUrl(lang, hit.type, hit.slug),
+      type: hit.type,
+    };
+    // category 仅 article 结果携带（wiki 结果不出现该字段）
+    if (hit.type === 'article' && hit.category) item.category = hit.category;
+    return item;
+  });
 
   return json({ query: q, results, total: results.length } satisfies WikiSearchResponse, 200, cors);
 }

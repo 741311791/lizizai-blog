@@ -10,6 +10,7 @@
 
 import {
   chunkIds,
+  reindexArticleVectors,
   reindexWikiVectors,
   type ReindexEnv,
   type WikiChunk,
@@ -258,4 +259,179 @@ async function main() {
   if (failed > 0) process.exit(1);
 }
 
-main();
+// ─── article reindex（12-22 Phase 2：texts 内嵌消费 + article: id + type metadata） ───
+
+const ARTICLE_DELTA_KEY = 'blog-data/article-vector-delta.json';
+
+function putArticleDelta(
+  store: Map<string, string>,
+  delta: { generatedAt?: string; upserts?: Array<{ slug: string; title: string; category: string; chunkCount: number; texts: string[] }>; deletes?: Array<{ slug: string; chunkCount: number }> },
+) {
+  store.set(ARTICLE_DELTA_KEY, JSON.stringify({
+    generatedAt: '2026-12-22T00:00:00.000Z',
+    upserts: [],
+    deletes: [],
+    ...delta,
+  }));
+}
+
+async function articleTests() {
+  console.log('\n── 测试: reindexArticleVectors() 正常路径（texts 内嵌 + article: id + type metadata + 先删后插） ──\n');
+
+  // 11. texts 直接消费（不读 chunks.json）、删除先行、id/metadata 契约、成功删 delta
+  {
+    const { store, r2 } = mockR2();
+    // 故意不放任何 chunks.json：article delta 的 texts 内嵌消费必须不触达 R2 chunks
+    putArticleDelta(store, {
+      upserts: [{ slug: 'post-a', title: '文章A', category: 'ai-daily', chunkCount: 3, texts: ['甲', '乙', '丙'] }],
+      deletes: [{ slug: 'old-post', chunkCount: 2 }],
+    });
+    const mAI = mockAI();
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
+
+    assert(res.ok === true && res.upserts === 1 && res.deletes === 1 && res.vectors === 3, `11a. 结果计数 ok/upserts=1/deletes=1/vectors=3，实际 ${JSON.stringify(res)}`);
+    assert(mV.ops.length === 2 && mV.ops[0].op === 'delete' && mV.ops[1].op === 'upsert', `11b. 先删后插，实际 ${JSON.stringify(mV.ops.map(o => o.op))}`);
+    assert(JSON.stringify(mV.ops[0].ids) === JSON.stringify(['article:old-post#0', 'article:old-post#1']), `11c. delete 按缓存块数生成 article: id 段，实测 ${JSON.stringify(mV.ops[0].ids)}`);
+    assert(JSON.stringify(mV.ops[1].ids) === JSON.stringify(['article:post-a#0', 'article:post-a#1', 'article:post-a#2']), `11d. upsert id=article:{slug}#{idx}，实测 ${JSON.stringify(mV.ops[1].ids)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '11e. 全部成功后 delta 文件已删除');
+    const v = mV.vectors.get('article:post-a#1');
+    assert(!!v && v.metadata.type === 'article' && v.metadata.slug === 'post-a' && v.metadata.title === '文章A' && v.metadata.category === 'ai-daily', `11f. metadata 契约 {type,slug,title,category}，实际 ${JSON.stringify(v?.metadata)}`);
+    assert(v.values.length === 2 && v.values[0] === '乙'.length, `11g. embed 值与内嵌 texts 一一对应，实际 ${JSON.stringify(v.values)}`);
+    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([3]), `11h. 3 条 texts 单批 embed，实际 ${JSON.stringify(mAI.embedCalls)}`);
+  }
+
+  console.log('\n── 测试: reindexArticleVectors() 分批（embed ≤64 / upsert ≤500 / delete ≤1000） ──\n');
+
+  // 12. 130 条 texts：embed 3 批（64/64/2）；upsert 单请求
+  {
+    const { store, r2 } = mockR2();
+    const texts = Array.from({ length: 130 }, (_, i) => `第${i}段`);
+    putArticleDelta(store, {
+      upserts: [{ slug: 'big-post', title: '长文章', category: 'notes', chunkCount: 130, texts }],
+    });
+    const mAI = mockAI();
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
+
+    assert(res.ok && res.vectors === 130, `12a. 130 向量全部写入，实际 ${JSON.stringify(res)}`);
+    assert(JSON.stringify(mAI.embedCalls) === JSON.stringify([64, 64, 2]), `12b. embed 分批 64/64/2，实际 ${JSON.stringify(mAI.embedCalls)}`);
+    assert(mV.ops.length === 1 && mV.ops[0].ids.length === 130, `12c. upsert 单请求 130 条（≤500 不再拆），实际 ${mV.ops.length} 次`);
+    assert(mV.vectors.has('article:big-post#129'), '12d. 末尾向量 id 正确');
+  }
+
+  // 13. 单篇超 1000 块：deleteByIds 按 1000/500 拆批（deletes 条目数 1 不触发保险丝）
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, { deletes: [{ slug: 'huge-post', chunkCount: 1500 }] });
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+
+    assert(res.ok && res.deletes === 1, `13a. 单条 delete 消费成功，实际 ${JSON.stringify(res)}`);
+    assert(mV.ops.length === 2 && mV.ops[0].ids.length === 1000 && mV.ops[1].ids.length === 500, `13b. deleteByIds 拆批 1000/500，实际 ${JSON.stringify(mV.ops.map(o => o.ids.length))}`);
+    assert(mV.ops[0].ids[0] === 'article:huge-post#0' && mV.ops[1].ids[499] === 'article:huge-post#1499', '13c. id 段 0..1499 无缝');
+  }
+
+  console.log('\n── 测试: reindexArticleVectors() 删除尖峰保险丝（>300 拒绝消费） ──\n');
+
+  // 14. deletes=301 超保险丝：ok:false、明确错误、delta 保留、无向量操作
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      deletes: Array.from({ length: 301 }, (_, i) => ({ slug: `gone-${i}`, chunkCount: 1 })),
+    });
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+
+    assert(res.ok === false && res.error?.includes('保险丝') === true, `14a. 拒绝消费并报明确错误，实际 ${JSON.stringify(res)}`);
+    assert(res.deletes === 301, `14b. 报告拒绝的 delete 条目数，实际 ${res.deletes}`);
+    assert(store.has(ARTICLE_DELTA_KEY), '14c. delta 保留（下轮/人工确认后重试）');
+    assert(mV.ops.length === 0, '14d. 未产生任何向量操作');
+  }
+
+  // 15. deletes=300 恰在阈值内：正常消费（>300 才拒绝）
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      deletes: Array.from({ length: 300 }, (_, i) => ({ slug: `gone-${i}`, chunkCount: 1 })),
+    });
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(res.ok === true && res.deletes === 300, `15a. 300 条删除放行，实际 ${JSON.stringify(res)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '15b. 消费成功删除 delta');
+  }
+
+  console.log('\n── 测试: reindexArticleVectors() 部分失败保留 delta / 空 delta / 双线互不干扰 ──\n');
+
+  // 16. 第二篇 embed 持续失败：第一篇计入 processed，delta 保留，ok:false
+  {
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      upserts: [
+        { slug: 'good-post', title: '好文章', category: 'notes', chunkCount: 2, texts: ['好一', '好二'] },
+        { slug: 'bad-post', title: '坏文章', category: 'notes', chunkCount: 1, texts: ['坏一'] },
+      ],
+    });
+    const mAI = mockAI({ failAfter: 1 }); // good 的 1 批成功，bad 的 2 次尝试全失败
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
+
+    assert(res.ok === false && !!res.error, `16a. 返回 ok:false + error，实际 ${JSON.stringify(res)}`);
+    assert(res.processed?.upsertedDocs === 1 && res.processed?.upsertedVectors === 2, `16b. processed 记录已完成进度，实际 ${JSON.stringify(res.processed)}`);
+    assert(store.has(ARTICLE_DELTA_KEY), '16c. 部分失败保留 delta（下轮重试幂等）');
+    assert(mV.vectors.size === 2, `16d. 已完成文章的向量保留在库中，实际 ${mV.vectors.size}`);
+  }
+
+  // 17. delta 不存在 → 空转返回；空 delta（脏文件）→ 清掉
+  {
+    const { r2 } = mockR2();
+    const mAI = mockAI();
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mAI.ai, mV.binding));
+    assert(res.ok && res.upserts === 0 && res.deletes === 0 && res.vectors === 0, `17a. 缺 delta 返回零计数，实际 ${JSON.stringify(res)}`);
+    assert(mAI.embedCalls.length === 0 && mV.ops.length === 0, '17b. 不触发 embed/upsert');
+
+    const { store: store2, r2: r2b } = mockR2();
+    putArticleDelta(store2, {});
+    const res2 = await reindexArticleVectors(makeEnv(r2b, mockAI().ai, mockVectorize().binding));
+    assert(res2.ok && res2.upserts === 0, `17c. 空 delta 零计数，实际 ${JSON.stringify(res2)}`);
+    assert(!store2.has(ARTICLE_DELTA_KEY), '17d. 空 delta 文件被清理');
+  }
+
+  // 18. delta JSON 损坏 → ok:false 且保留文件
+  {
+    const { store, r2 } = mockR2({ [ARTICLE_DELTA_KEY]: '{not-json' });
+    const res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mockVectorize().binding));
+    assert(res.ok === false && !!res.error, `18a. 解析失败返回 ok:false，实际 ${JSON.stringify(res)}`);
+    assert(store.has(ARTICLE_DELTA_KEY), '18b. 损坏 delta 保留不删');
+  }
+
+  // 19. 双线互不干扰：wiki delta 与 article delta 并存时各自独立消费
+  {
+    const { store, r2 } = mockR2();
+    putChunks(store, 'doc-w', [chunk(0, 'wiki 内容')]);
+    putDelta(store, { upserts: [{ nodeToken: 'nw', slug: 'doc-w', title: 'Wiki文档', chunkCount: 1, path: [] }] });
+    putArticleDelta(store, {
+      upserts: [{ slug: 'post-x', title: '文章X', category: 'notes', chunkCount: 1, texts: ['文章内容'] }],
+    });
+    const mV1 = mockVectorize();
+    const wikiRes = await reindexWikiVectors(makeEnv(r2, mockAI().ai, mV1.binding));
+    assert(wikiRes.ok && wikiRes.upserts === 1, `19a. wiki 线正常消费，实际 ${JSON.stringify(wikiRes)}`);
+    assert(!store.has(DELTA_KEY), '19b. wiki delta 已消费');
+    assert(store.has(ARTICLE_DELTA_KEY), '19c. article delta 不受 wiki 消费影响');
+
+    const mV2 = mockVectorize();
+    const articleRes = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV2.binding));
+    assert(articleRes.ok && articleRes.upserts === 1, `19d. article 线正常消费，实际 ${JSON.stringify(articleRes)}`);
+    assert(!store.has(ARTICLE_DELTA_KEY), '19e. article delta 已消费');
+    assert(mV2.vectors.has('article:post-x#0') && !mV2.vectors.has('nw#0'), '19f. 命名空间隔离：article 向量带前缀，wiki id 不混入');
+  }
+
+  console.log(`\n═══════════════════════════════`);
+  console.log(`  通过: ${passed}  失败: ${failed}`);
+  console.log(`═══════════════════════════════\n`);
+  if (failed > 0) process.exit(1);
+}
+
+// 主入口：wiki 系列（1–10）→ article 系列（11–19）；任一系列断言失败即 exit 非零
+main().then(articleTests);
