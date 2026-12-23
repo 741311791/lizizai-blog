@@ -242,13 +242,14 @@ const ARTICLE_DELETE_SPIKE = 300;
 
 /**
  * 分片块数预算（游标续传协议）：每次 /wiki/reindex 只消费「一片」upserts，按块数从
- * 顺序取整篇入片。1500 块 → embed ceil(1500/64)=24 批 + upsert ceil(1500/500)=3 批 +
- * 固定开销 ~5（delta 读/回写、删除段）≈ 32 子请求 < 免费层 50（留安全余量）。
- * 线上实测依据：语料 259 篇长日报实际 ≈ 3100+ 块，聚合修复后仍报 Too many subrequests
- * （processed 0 死在 embed 阶段）——任何单次调用式方案都无解，必须分片 + workflow
- * 循环调用（feishu-sync.yml reindex 步骤按 .articles.remaining 驱动，上限 15 轮）。
+ * 顺序取整篇入片。300 块 → embed ceil(300/64)=5 批 + upsert 1 批 + 固定开销 ~5
+ * ≈ 11 子请求，且单片 CPU/内存轻量。
+ * 线上实测依据（两轮教训）：① 259 篇长日报实际 ≈ 3100+ 块，逐篇 embed = 259 子请求
+ * 破 50 上限；② 聚合修复后单片 1500 块（24 embed 批 + 2.5MB JSON 解析 + 大数组组装）
+ * 又触发免费层 CPU/资源 503——单片必须足够轻，靠 workflow 循环调用补量
+ * （feishu-sync.yml reindex 步骤按 .articles.remaining 驱动，上限 40 轮）。
  */
-const SLICE_CHUNK_BUDGET = 1500;
+const SLICE_CHUNK_BUDGET = 300;
 
 /**
  * 消费 article-vector-delta.json（分片消费 + 游标续传协议）。

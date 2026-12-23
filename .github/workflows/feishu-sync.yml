@@ -83,22 +83,30 @@ jobs:
       - name: Wiki 向量 reindex（消费 wiki/article delta → embed + Vectorize）
         # 同步器把本轮变更写成 R2 的 wiki-vector-delta.json / article-vector-delta.json，
         # worker 端点消费它们完成 embedding 与 Vectorize upsert/deletes。
-        # article delta 按块数预算分片消费（SLICE_CHUNK_BUDGET=1500，单请求子请求 ≈32<50），
-        # 单次请求只消费一片并把剩余游标回写 delta——因此本步循环调用直到 .articles.remaining=0；
-        # 全部消费完 worker 删除 delta，remaining 自然为 0；wiki 线空转轮次成本近零（空 delta 直接返回）。
+        # article delta 按块数预算分片消费（SLICE_CHUNK_BUDGET=300：单片子请求 ≈11 且 CPU/内存轻量，
+        # 免费层实测 1500 块/片会 503），单次请求只消费一片并把剩余游标回写 delta——
+        # 因此本步循环调用直到 .articles.remaining=0；全部消费完 worker 删除 delta。
+        # 循环容错：偶发 5xx/超时连续计数，≥5 次才失败告警（瞬时抖动 sleep 后重试）。
         # 不设 if 门：默认 success() 门下同步失败/被杀时本步跳过，落盘的累积 delta
         # 留待下一轮成功运行消费（worker 幂等，upsert 重做无害）。
-        # curl -sf 在 HTTP 非 2xx / 连接失败时 exit 非零，由下方通知步骤（failure() || cancelled()）告警
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         # 块标量：值里 "X-Sync-Token: ..." 含冒号+空格，单行 plain scalar 会被 YAML 拆成映射（js-yaml 实测报错）
         run: |
           remaining=999
-          for i in $(seq 1 15); do
-            resp=$(curl -sfS --max-time 300 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN") || exit 1
-            remaining=$(echo "$resp" | jq -r '.articles.remaining // 0')
-            [ "$remaining" = "0" ] && break
-            sleep 2
+          fails=0
+          for i in $(seq 1 40); do
+            if resp=$(curl -sfS --max-time 300 -X POST https://sync.lizizai.xyz/wiki/reindex -H "X-Sync-Token: $SYNC_TOKEN"); then
+              fails=0
+              remaining=$(echo "$resp" | jq -r '.articles.remaining // 0')
+              [ "$remaining" = "0" ] && break
+              sleep 3
+            else
+              fails=$((fails+1))
+              echo "reindex 第 $i 轮请求失败（连续第 $fails 次）"
+              [ "$fails" -ge 5 ] && { echo "::error::reindex 连续失败 $fails 次，中止"; exit 1; }
+              sleep 5
+            fi
           done
           [ "$remaining" = "0" ] || { echo "::error::article delta 未消费完（remaining=$remaining）"; exit 1; }
 
