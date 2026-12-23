@@ -1,26 +1,32 @@
 'use client';
 
 /**
- * WikiSearchResults — SearchDialog 的「知识库」语义搜索分组（R6，Phase 3）
+ * WikiSearchResults — SearchDialog 的「全站语义」混合搜索分组（R5，Phase 3）
  *
  * - useWikiSearch：调 Worker 公开端点 /wiki/search（sync.lizizai.xyz），请求序号防竞态
  *   （与 usePagefind 同模式）；由 SearchDialogV2 现有 200ms 防抖内并行触发
- * - WikiSearchResults：分组渲染 + snippet 关键词高亮（简单 split；语义查询无字面命中时原文显示）
+ * - 统一混排契约（12-22 R4）：article + wiki 单一列表按 score 降序，每条带 type；
+ *   url 由端点按 type 生成（article→/{lang}/article/{slug}，wiki→/{lang}/wiki/{slug}），
+ *   前端直接跳返回 url，不再本地拼接
+ * - WikiSearchResults：type 徽标（文章/Wiki）+ 文章 category 徽标 + snippet 关键词高亮
+ *   （简单 split；语义查询无字面命中时原文显示）
  * - 不改变现有 Pagefind 文章搜索行为，仅在其后追加分组
  */
 
 import { useState, useCallback, useRef } from 'react';
 import { useTranslations } from 'next-intl';
-import { BookOpen, Loader2 } from 'lucide-react';
+import { BookOpen, FileText, Loader2 } from 'lucide-react';
 
-/** /wiki/search 响应条目（worker wiki-search.ts WikiSearchResult 契约） */
+/** /wiki/search 响应条目（worker wiki-search.ts WikiSearchResult 契约，12-22 统一混排） */
 export interface WikiSearchResultItem {
+  type: 'article' | 'wiki'; // 命中来源（旧 wiki 向量无 metadata.type，端点缺省判 wiki）
   slug: string;
   title: string;
-  path: string; // " › " join 的面包屑
+  path: string; // " › " join 的面包屑；article 无面包屑，端点置空串
   snippet: string;
   score: number;
-  url: string; // /{lang}/wiki/{slug}
+  url: string; // 端点按 type 生成：/{lang}/article/{slug} 或 /{lang}/wiki/{slug}
+  category?: string; // article 专用：分类 slug（wiki 结果不带此字段）
 }
 
 // NEXT_PUBLIC_SYNC_URL 的既有约定是完整触发端点（含 /sync 路径，见 app/api/admin/sync/route.ts），
@@ -142,35 +148,50 @@ export default function WikiSearchResults({ results, loading, error, query, onSe
           </p>
         </div>
       </div>
-      {results.map((result) => (
-        <button
-          key={result.url}
-          onClick={() => onSelect(result.url)}
-          className="group relative flex w-full items-start gap-3 border-b border-border/60 px-4 py-3 text-left transition-colors last:border-0 hover:bg-muted/60"
-        >
-          {/* 左侧金色游标指示条（与文章结果项同款） */}
-          <span
-            aria-hidden="true"
-            className="absolute left-0 top-0 h-full w-[2px] origin-top scale-y-0 bg-primary transition-transform duration-200 group-hover:scale-y-100"
-          />
-          <BookOpen className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary/80" />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-baseline gap-3">
-              <span className="truncate text-sm font-medium">{result.title}</span>
-              {result.path && (
-                <span className="shrink-0 truncate font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground/60">
-                  {result.path}
+      {results.map((result) => {
+        const isArticle = result.type === 'article';
+        const Icon = isArticle ? FileText : BookOpen;
+        return (
+          <button
+            key={result.url}
+            onClick={() => onSelect(result.url)}
+            className="group relative flex w-full items-start gap-3 border-b border-border/60 px-4 py-3 text-left transition-colors last:border-0 hover:bg-muted/60"
+          >
+            {/* 左侧金色游标指示条（与文章结果项同款） */}
+            <span
+              aria-hidden="true"
+              className="absolute left-0 top-0 h-full w-[2px] origin-top scale-y-0 bg-primary transition-transform duration-200 group-hover:scale-y-100"
+            />
+            <Icon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary/80" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                {/* type 徽标：hairline 胶囊（与 ContentTypeBadgeV2 同语言，尺寸贴合对话框行） */}
+                <span className="shrink-0 rounded-full border border-border/70 px-1.5 py-px font-mono text-[9px] uppercase leading-none tracking-[0.14em] text-muted-foreground/80">
+                  {isArticle ? t('searchTypeArticle') : t('searchTypeWiki')}
                 </span>
+                <span className="truncate text-sm font-medium">{result.title}</span>
+                {/* category 徽标（仅 article 携带；样式与 Pagefind 结果的分类标同款） */}
+                {result.category && (
+                  <span className="shrink-0 truncate font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-primary/90">
+                    {result.category}
+                  </span>
+                )}
+                {/* 面包屑（仅 wiki 命中有 path；article 端点置空串） */}
+                {result.path && (
+                  <span className="shrink-0 truncate font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground/60">
+                    {result.path}
+                  </span>
+                )}
+              </div>
+              {result.snippet && (
+                <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                  <HighlightSnippet text={result.snippet} query={query} />
+                </p>
               )}
             </div>
-            {result.snippet && (
-              <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                <HighlightSnippet text={result.snippet} query={query} />
-              </p>
-            )}
-          </div>
-        </button>
-      ))}
+          </button>
+        );
+      })}
     </div>
   );
 }

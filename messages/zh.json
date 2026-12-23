@@ -287,7 +287,9 @@
     "nonDocHint": "暂不支持在线查看",
     "breadcrumbLabel": "知识库导航",
     "breadcrumbHome": "首页",
-    "searchGroup": "知识库",
+    "searchGroup": "全站语义",
+    "searchTypeArticle": "文章",
+    "searchTypeWiki": "Wiki",
     "searchLoading": "正在检索知识库",
     "searchError": "知识库检索暂不可用"
   },

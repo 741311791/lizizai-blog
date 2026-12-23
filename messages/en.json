@@ -287,7 +287,9 @@
     "nonDocHint": "Not available online",
     "breadcrumbLabel": "Wiki navigation",
     "breadcrumbHome": "Home",
-    "searchGroup": "Wiki",
+    "searchGroup": "Site-wide",
+    "searchTypeArticle": "Article",
+    "searchTypeWiki": "Wiki",
     "searchLoading": "Searching wiki",
     "searchError": "Wiki search unavailable"
   },
