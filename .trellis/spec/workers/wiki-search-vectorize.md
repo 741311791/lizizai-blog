@@ -87,3 +87,24 @@ if (snapshotDue) { await putDelta(); await putWikiJson(); }
 - 快照 block 内两条 R2 put 非事务（毫秒窗口残余，delta 先行已使失败模式自愈）
 - 面包屑/树 key 按 title 匹配，同名 title 理论错链（展示层问题，非数据层）
 - 非 docx 节点（sheet/bitable）仅进导航树不索引正文（PRD Out of Scope）
+
+## 9. Article 线契约（12-22 任务增补，2026-12-23 线上实测）
+
+### Scope
+R2 文章库（articles.json 全量语料）向量化 + 搜索统一混排。独立文件 `article-vector.ts`（Actions）/ `wiki-vector.ts` 扩展（worker）/ `wiki-search.ts` 统一混排。
+
+### Signatures & Contracts
+- **向量 id**：`article:{slug}#{idx}`，但 slug **字节预算分流**——`articleVectorPrefix(slug)`：UTF-8 ≤40 字节保留原 slug；超限用 `articleIdHash`（FNV-1a 双种子 13 hex，52bit）——Vectorize id 上限 **64 字节**（40008 实测：中文 slug 每汉字 3 字节，长标题 slug 72 字节超限）。metadata.slug 恒为真实 slug；删除段与 upsert 段共用同一前缀函数（对齐由构造保证）。**改 id 形态必须考虑存量向量孤儿问题**（分流使存量零迁移）
+- **article delta（texts 内嵌）**：`{generatedAt, upserts:[{slug,title,category,chunkCount,texts:string[]}], deletes:[{slug,chunkCount}]}`——texts 内嵌使 worker 免逐篇读 R2（50 subrequest 约束）
+- **分片消费协议（游标续传）**：`SLICE_CHUNK_BUDGET=300` 块/片——单片 1500 块实测触发免费层资源 503（24 embed 批 + 2.5MB JSON 解析 + 大数组组装超免费 CPU/资源）；300 块/片 ≈ 11 子请求且轻量。worker 单次只消费一片 → 重写 delta 为剩余（游标）→ 响应 `articles.remaining`；workflow reindex 步骤循环调用（80 轮上限 + 连败 10 次熔断 + 瞬时失败 sleep 重试）直到 remaining=0
+- **聚合 embed**：跨篇聚合 texts → 全局 ≤64/批 → 并发 3 worker 池 → 按全局序号映射回 id（`g=floor(g/64)*64 + g%64` 对位测试锁定）。embed 阶段失败 = 本轮 0 向量入库；upsert 阶段部分失败 = 已写批次保留（幂等覆盖）
+- **删除风暴断路器（Actions 侧）**：articles.json 读取失败（3 次重试后）→ 空语料会全量 deletes → 断路器：deletes > 存量 50% 且非 forceSync → 拒绝删除（否则文章本体被整目录销毁且不可自愈）。worker 侧防御纵深：article delta deletes > 300（ARTICLE_DELETE_SPIKE）拒绝消费
+- **搜索统一混排**：topK 20 单次 query → 按 `m.type ?? 'wiki'` 分流 → 合并单列 score 降序；去重 key `type:slug`（slug 跨分类可撞名）；url 按 type 生成；article snippet 路径 `articles/{category}/{slug}/chunks.json`
+
+### Gotchas（线上实测教训）
+> **Warning**: Vectorize `describe().vectorCount` 反映的是**异步处理队列**的已消化数——大规模 upsert 后立即对账会偏小（实测 414 差值，数分钟后收敛），对账前先看 `processedUpToDatetime`。
+> **Warning**: 实测规模估算必须以真实语料为准——「日报文章短」的直觉错了一倍以上（259 篇 = 17,248 块，平均 66 块/篇）。分块数 = embed 批次数 = subrequest 主导项。
+> **Warning**: slug 跨分类撞名真实存在（`ai-fast-learning-2026-11-28` 双篇，源头标题日期错位）——以 slug 为唯一键的任何 state/去重都要预设撞名行为。
+
+### Tests Required
+`wiki-vector.test.ts` 20 系列（259×12 = 3108 块线上同构回归锚）、23 系列（id 字节边界）、16 系列（embed/upsert 两阶段部分失败）；`article-vector.test.ts`（四态/剪枝/断路器/崩溃自愈）。

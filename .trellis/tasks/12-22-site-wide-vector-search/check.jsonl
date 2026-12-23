@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/workers/wiki-search-vectorize.md", "reason": "检查项：article 线是否满足全部既有契约（delta 先于 state、围栏分块、分批上限、id/metadata 契约、端点安全）"}
+{"file": ".trellis/tasks/archive/2026-12/12-20-feishu-wiki-semantic-search/research-feishu-wiki-and-vectorize.md", "reason": "检查项：调用的 API 事实（频控/字段名/额度）与调研一致；50 subrequest 约束的解算（delta 内嵌 texts）成立"}
