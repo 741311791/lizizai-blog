@@ -251,6 +251,50 @@ const ARTICLE_DELETE_SPIKE = 300;
  */
 const SLICE_CHUNK_BUDGET = 300;
 
+// ─── article 向量 id（线上 40008 实测教训：Vectorize id 上限 64 字节，UTF-8 口径） ───
+
+/**
+ * slug 部分的字节预算：'article:'(8) + slug + '#'(1) + idx(≤4 位) ≤ 64 → slug ≤ 51 字节，
+ * 取 40 留余量。slugifyWiki 保留中文（UTF-8 每汉字 3 字节），长标题文章的 slug 轻松超限
+ * ——线上实测 VECTOR_UPSERT_ERROR (40008) id too long; max is 64 bytes, got 72 bytes，
+ * 剩余 20 篇长 slug 文档 upsert 恒失败 → delta 卡死。
+ */
+const ARTICLE_ID_SLUG_MAX_BYTES = 40;
+
+/** FNV-1a 32 位（指定种子，按 UTF-8 字节迭代）：纯同步、无 crypto 依赖（worker 与 tsx 测试环境均可运行） */
+function fnv1a32(s: string, seed: number): number {
+  let h = seed >>> 0;
+  for (const b of new TextEncoder().encode(s)) {
+    h ^= b;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * slug → 13 位小写十六进制确定性短哈希（两个不同种子的 FNV-1a 32 位拼接取前 13 字符
+ * = 52bit）：259 篇碰撞概率 ≈ 7e-12 ≈ 0，1 万篇 ≈ 1e-8。同 slug 恒得同 hash
+ * （幂等覆盖与删除对齐的前提）。
+ */
+export function articleIdHash(slug: string): string {
+  const a = fnv1a32(slug, 0x811c9dc5);
+  const b = fnv1a32(slug, 0xdeadbeef);
+  return (a.toString(16).padStart(8, '0') + b.toString(16).padStart(8, '0')).slice(0, 13);
+}
+
+/**
+ * article 向量 id 前缀（upsert 与 delete 段共用同一函数——对齐由构造保证）：
+ * - slug ≤ 40 字节 → `article:{slug}`：与存量已入库向量 id 形态完全一致（短 slug 的
+ *   已入库向量零迁移，后续更新/剪枝照常按同 id 覆盖与摘除，不产生孤儿向量）
+ * - slug 超 40 字节 → `article:{hash}`：完整 id 最长 8+13+1+4 = 26 字节 ✓
+ * metadata.slug 恒为真实 slug（搜索路由/分类徽标/前端跳转不受 id 形态影响）。
+ */
+export function articleVectorPrefix(slug: string): string {
+  return new TextEncoder().encode(slug).length <= ARTICLE_ID_SLUG_MAX_BYTES
+    ? `article:${slug}`
+    : `article:${articleIdHash(slug)}`;
+}
+
 /**
  * 消费 article-vector-delta.json（分片消费 + 游标续传协议）。
  * 线上实测依据：语料 259 篇长日报实际 ≈ 3100+ 块，聚合修复（全局分批 + 并发 3）后仍
@@ -267,7 +311,8 @@ const SLICE_CHUNK_BUDGET = 300;
  * 3. 全局 ≤64/批分批 → 并发 3 worker 池（cursor 领取 + Promise.all；子请求总数不变，
  *    墙钟 ÷3——二轮线上教训：串行墙钟撞 Actions curl 超时）
  * 4. 向量组装：全局序号 g → 批次 floor(g/EMBED_BATCH) / 批内 g%EMBED_BATCH 映射回
- *    embedding；向量 id 用篇内序号 j（article:{slug}#{j}，与 delete id 段 0..n-1 对齐不变）
+ *    embedding；向量 id 用篇内序号 j（{前缀}#{j}，前缀 = articleVectorPrefix(slug)，
+ *    与 delete id 段 0..n-1 对齐不变）
  * 5. ≤500/批 upsert
  * 6. 游标续传：全部消费完 → 删 delta（remaining=0）；否则重写 delta 为剩余部分
  *    （deletes 已全消费置空）→ remaining=rest.length，ok=true
@@ -281,8 +326,11 @@ const SLICE_CHUNK_BUDGET = 300;
  *
  * 与 reindexWikiVectors 的差异：
  * - upsert 文本直接取 delta 内嵌 texts，不读 chunks.json（Actions 侧已内嵌）
- * - 向量 id 加 `article:` 命名空间前缀（`article:{slug}#{idx}`，slug 已 slugify 不含 `#`，
- *   与 wiki `{nodeToken}#{idx}` 隔离；wiki 向量不迁移，搜索端按 metadata type 分流、缺省判 wiki）
+ * - 向量 id 加 `article:` 命名空间前缀（`{前缀}#{idx}`，前缀 = articleVectorPrefix(slug)：
+ *   短 slug（≤40 字节）用原 slug——与存量已入库向量 id 形态一致、零迁移；超限 slug 用
+ *   13 位确定性短哈希（线上 40008 实测：Vectorize id 上限 64 字节，中文 slug UTF-8 膨胀）。
+ *   slug 已 slugify 不含 `#`；与 wiki `{nodeToken}#{idx}` 隔离；搜索端按 metadata type
+ *   分流、缺省判 wiki）
  * - metadata = {type:'article', slug, title, category}（搜索响应透传 category 做分类徽标）
  */
 export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleReindexResult> {
@@ -340,7 +388,7 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
     // 1. deletes 先行一次性全消费（先删后插顺序契约同 wiki：缩容剪枝的旧 id 段与同文章
     //    新 id 段重叠，先插后删会误删新向量；量小，一次性全消费不占分片预算）
     for (const d of deletes) {
-      const ids = chunkIds(`article:${d.slug}`, d.chunkCount);
+      const ids = chunkIds(articleVectorPrefix(d.slug), d.chunkCount);
       for (let i = 0; i < ids.length; i += DELETE_BATCH) {
         const batch = ids.slice(i, i + DELETE_BATCH);
         await env.VECTORIZE.deleteByIds(batch);
@@ -383,7 +431,7 @@ export async function reindexArticleVectors(env: ReindexEnv): Promise<ArticleRei
       for (let j = 0; j < span.count; j++) {
         const g = span.start + j;
         vectors.push({
-          id: `article:${span.u.slug}#${j}`,
+          id: `${articleVectorPrefix(span.u.slug)}#${j}`,
           values: batchEmbeddings[Math.floor(g / EMBED_BATCH)][g % EMBED_BATCH],
           metadata: {
             type: 'article',

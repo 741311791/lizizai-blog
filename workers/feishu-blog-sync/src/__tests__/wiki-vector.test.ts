@@ -5,14 +5,17 @@
  * embed 失败重试 1 次、部分失败保留 delta（幂等重跑前提）、delta 缺失/空/脏文件
  * 分支、向量 metadata 契约（slug/title/path/nodeToken/chunkIdx）。
  *
- * article 线（11–22，12-22 Phase 2）：texts 内嵌消费（跨篇聚合 + 全局分批 ≤64 + 并发 3
+ * article 线（11–23，12-22 Phase 2）：texts 内嵌消费（跨篇聚合 + 全局分批 ≤64 + 并发 3
  * worker 池——embed 调用次数 == ceil(总块数/64) 而非篇数，259 篇逐篇 embed 的线上翻车
  * 回归锚）、全局序号→批次/批内映射对位（不串位）、article: id（篇内序号与 delete 段
  * 对齐）、type metadata、先删后插、删除尖峰保险丝（>300 拒绝 / 300 放行）、embed 阶段
  * 失败 0 向量入库 / upsert 阶段部分失败进度上报、双 delta 线互不干扰；
  * 分片消费协议（二轮线上实测教训：3100+ 块语料聚合修复后仍 Too many subrequests——
- * SLICE_CHUNK_BUDGET=1500 切片 + 游标续传）：259 篇实测规模 3 片消费完、单篇超预算
- * 独占片、失败回写「本片未完成篇 + 未消费 rest」且已成功篇不重复（幂等续传）。
+ * SLICE_CHUNK_BUDGET 切片 + 游标续传）：259 篇实测规模多片消费完、单篇超预算
+ * 独占片、失败回写「本片未完成篇 + 未消费 rest」且已成功篇不重复（幂等续传）；
+ * 长 slug 短哈希 id（三轮线上实测 40008：Vectorize id 上限 64 字节，中文 slug UTF-8
+ * 膨胀）——articleVectorPrefix 字节预算分流（≤40 字节保留原 slug = 存量零迁移；超限
+ * 13 位 FNV-1a×2 确定性 hash）、同 slug 恒同 id、删除段与 upsert 段精确对齐。
  *
  * 运行: npx tsx src/__tests__/wiki-vector.test.ts
  */
@@ -21,6 +24,8 @@ import {
   chunkIds,
   reindexArticleVectors,
   reindexWikiVectors,
+  articleIdHash,
+  articleVectorPrefix,
   type ArticleReindexResult,
   type ReindexEnv,
   type WikiChunk,
@@ -555,7 +560,7 @@ async function articleTests() {
     assert(mV.vectors.get('article:daily-249#0').metadata.slug === 'daily-249', '20h. 片界后首篇 metadata 正确');
   }
 
-  // 21. 单篇超预算独占片：A 1600 块（>1500）+ B 100 块 → 片1=[A] 独占、片2=[B]
+  // 21. 单篇超预算独占片：A 1600 块（>300 预算）+ B 100 块 → 片1=[A] 独占、片2=[B]
   {
     const { store, r2 } = mockR2();
     putArticleDelta(store, {
@@ -586,7 +591,7 @@ async function articleTests() {
     putArticleDelta(store, { upserts: [mkDoc('a'), mkDoc('b'), mkDoc('c')] }); // 2400 块
 
     const mV = mockVectorize();
-    // 轮1：片=[a]（a+b=1600>1500 → a 独占）→ 成功 → 剩余 [b,c]
+    // 轮1：片=[a]（a 800 块 > 300 预算 → a 独占）→ 成功 → 剩余 [b,c]
     const r1 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
     assert(r1.ok && r1.upserts === 1 && r1.remaining === 2, `22a. 轮1 消费 a → remaining=2，实际 ${JSON.stringify(r1)}`);
 
@@ -610,6 +615,71 @@ async function articleTests() {
     assert(mV.vectors.size === 2400, `22i. 三篇 2400 向量全量入库，实际 ${mV.vectors.size}`);
     const perDoc = (p: string) => Array.from(mV.vectors.keys()).filter(k => k.startsWith(p)).length;
     assert(perDoc('article:a#') === 800 && perDoc('article:b#') === 800 && perDoc('article:c#') === 800, `22j. 各篇 800 向量无缺失无重复，实际 ${perDoc('article:a#')}/${perDoc('article:b#')}/${perDoc('article:c#')}`);
+  }
+
+  console.log('\n── 测试: article 向量 id（长 slug 短哈希 / 确定性 / 删除对齐 / 64 字节上限） ──\n');
+
+  // 23a. 纯函数：确定性 + 格式 + 字节预算分流（短 slug 保留原形态 = 存量向量零迁移）
+  {
+    assert(articleIdHash('daily-report') === articleIdHash('daily-report'), '23a1. 同 slug 同 hash（幂等覆盖前提）');
+    assert(articleIdHash('a') !== articleIdHash('b'), '23a2. 不同 slug 不同 hash');
+    assert(/^[0-9a-f]{13}$/.test(articleIdHash('任意slug')), `23a3. 13 位小写 hex（52bit），实测 ${articleIdHash('任意slug')}`);
+    assert(articleVectorPrefix('short-slug') === 'article:short-slug', '23a4. 短 slug 保留原 id 形态（存量已入库向量 id 不变，零迁移）');
+    const c42 = '文'.repeat(14); // 14 汉字 = 42 字节 > 40 预算
+    assert(articleVectorPrefix(c42) === `article:${articleIdHash(c42)}`, '23a5. 超 40 字节 slug → hash 前缀');
+    const c39 = '文'.repeat(13); // 13 汉字 = 39 字节 ≤ 40
+    assert(articleVectorPrefix(c39) === `article:${c39}`, '23a6. 39 字节中文 slug → 原 slug 形态');
+  }
+
+  // 23b. 长 slug（60 汉字 = 180 字节）upsert 入库：id ≤ 64 字节、metadata.slug 保留真实 slug
+  {
+    const longSlug = '很'.repeat(60);
+    const { store, r2 } = mockR2();
+    putArticleDelta(store, {
+      upserts: [{ slug: longSlug, title: '超长标题文章', category: 'notes', chunkCount: 3, texts: ['甲', '乙', '丙'] }],
+    });
+    const mV = mockVectorize();
+    const res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    const prefix = `article:${articleIdHash(longSlug)}`;
+    const ids = mV.ops[0].ids;
+    assert(res.ok && res.vectors === 3, `23b1. 长 slug upsert 成功入库（线上 40008 的回归锚），实际 ${JSON.stringify(res)}`);
+    assert(ids.every((id: string) => new TextEncoder().encode(id).length <= 64), `23b2. 所有 id ≤ 64 字节，实测 ${JSON.stringify(ids.map((id: string) => new TextEncoder().encode(id).length))}`);
+    assert(JSON.stringify(ids) === JSON.stringify([`${prefix}#0`, `${prefix}#1`, `${prefix}#2`]), `23b3. id = article:{hash}#{idx}，实测 ${JSON.stringify(ids)}`);
+    const v = mV.vectors.get(`${prefix}#1`);
+    assert(!!v && v.metadata.slug === longSlug && v.metadata.category === 'notes', `23b4. metadata.slug 保留真实长 slug（路由/徽标不受 id 形态影响），实际 ${JSON.stringify(v?.metadata.slug)}`);
+  }
+
+  // 23c. 删除段与 upsert 段 id 对齐（长 slug）：同 hash 前缀删除能删净（缩容剪枝收敛）
+  {
+    const longSlug = '标'.repeat(60);
+    const { store, r2 } = mockR2();
+    const mV = mockVectorize();
+    putArticleDelta(store, {
+      upserts: [{ slug: longSlug, title: '长文', category: 'notes', chunkCount: 5, texts: ['一', '二', '三', '四', '五'] }],
+    });
+    const r1 = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r1.ok && mV.vectors.size === 5, `23c1. 长 slug 5 块入库，实际 ${mV.vectors.size}`);
+
+    // 缩容剪枝：重拉后 2 块 + deletes 记旧块数 5 → 先删后插收敛净 2 向量
+    putArticleDelta(store, {
+      upserts: [{ slug: longSlug, title: '长文', category: 'notes', chunkCount: 2, texts: ['新一', '新二'] }],
+      deletes: [{ slug: longSlug, chunkCount: 5 }],
+    });
+    const r2res = await reindexArticleVectors(makeEnv(r2, mockAI().ai, mV.binding));
+    assert(r2res.ok && r2res.deletes === 1, `23c2. 剪枝 delete 消费，实际 ${JSON.stringify(r2res)}`);
+    assert(mV.vectors.size === 2, `23c3. 旧 hash id 段删净 + 新 2 块插入 → 净 2（对齐由同一前缀函数保证），实际 ${mV.vectors.size}`);
+    const p23 = `article:${articleIdHash(longSlug)}`;
+    assert(mV.vectors.has(`${p23}#1`) && !mV.vectors.has(`${p23}#2`) && !mV.vectors.has(`${p23}#4`), '23c4. 保留新 0..1 段，旧 2..4 已删');
+  }
+
+  // 23d. 字节预算边界 + 组合 id 最长字节核算
+  {
+    const at40 = 'a'.repeat(40); // 40 字节（ASCII 1:1）→ 原 slug
+    const at41 = 'b'.repeat(41); // 41 字节 → hash
+    assert(articleVectorPrefix(at40) === `article:${at40}`, '23d1. 恰 40 字节 slug → 原 slug 形态');
+    assert(articleVectorPrefix(at41) === `article:${articleIdHash(at41)}`, '23d2. 41 字节 slug → hash 形态');
+    const idBytes = new TextEncoder().encode(`article:${articleIdHash(at41)}#9999`).length;
+    assert(idBytes === 26, `23d3. hash 形态完整 id 最长 26 字节（≤64 上限），实际 ${idBytes}`);
   }
 
   console.log(`\n═══════════════════════════════`);
