@@ -45,6 +45,31 @@ worker /wiki/ask（公开 + CORS + 限流 5/min/IP + 问题 ≤200 字符 + 历�
 
 **旧方案存档**：无框架手写循环（含逐 provider failover 包装 + 自定义 SSE）作为被否决备选记录在 git 历史（本文件上一版本）。
 
+## 2.5 部署拓扑：Agent 端点部署在 **Cloudflare Worker**（与向量检索同部署单元）
+
+**既定拓扑**（向量检索 /wiki/search 的现行部署形式，/wiki/ask 沿用）：
+
+```
+浏览器
+  ├─ 页面（含 /wiki 知识检索页）──── Vercel（Next.js，lizizai.xyz）
+  └─ 检索/问答 API ──────────────── Cloudflare Worker「feishu-blog-sync」（sync.lizizai.xyz）
+                                       ├─ R2 binding（chunks/语料读取）
+                                       ├─ Vectorize binding（向量检索）← 仅 Workers 运行时可绑
+                                       ├─ AI binding（Workers AI 兜底）← 同上
+                                       └─ secrets（SYNC_TOKEN / SILICONFLOW_API_KEY / ZHIPU_API_KEY）
+内容同步线 ────────────────────────── GitHub Actions（每日定时，与部署解耦）
+```
+
+**/wiki/ask 必须部署在 Worker 而非 Vercel 的硬理由**：
+1. **agent 工具 site_search 的执行需要 Vectorize/AI binding**——只有 Workers 运行时可访问；放 Vercel 就得 fetch 回 worker（多一跳 + 双平台凭证分散）
+2. **LLM Keys 收敛在 worker secrets**（与 SYNC_TOKEN 同处），不在 Vercel env 第二处管理
+3. 限流/CORS/降级模式在 worker 已验证，直接复用
+4. AI SDK 官方支持 Workers 运行时（框架无部署冲突）
+
+**流量路径**：浏览器直连 `sync.lizizai.xyz/wiki/ask`（CORS 白名单已覆盖生产域），SSE 流式回传；LLM 出站调用（智谱/SiliconFlow）自 CF 海外边缘节点发出，国内用户无墙问题。
+
+**部署动作**：`wrangler deploy`（主会话，带 CLOUDFLARE_ACCOUNT_ID env）——Agent 与向量检索同版本同次上线；Vercel 仅在前端提交时自动部署，两者独立互不阻塞。
+
 ## 3. 提供商故障转移链（R2 核心）
 
 ```
