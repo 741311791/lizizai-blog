@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/workers/wiki-search-vectorize.md", "reason": "检查项：/wiki/ask 复用检索段是否满足既有契约；wiki-search.ts 检索段抽取零行为变化；CORS/限流模式一致性"}
+{"file": ".trellis/tasks/12-24-wiki-ai-assistant/research-free-llm-platforms.md", "reason": "检查项：failover 链组成与限额是否符合调研结论（SiliconFlow 实名/智谱 glm-4.7-flash/Workers AI 额度共享）"}
