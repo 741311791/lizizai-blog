@@ -62,12 +62,13 @@ export default function PageHeaderV2({
   description,
   variant = 'circuit',
 }: {
-  count: number;
-  countLabel: string;
+  count?: number; // 可选：不传时不渲染计数行（知识检索页等无计数场景）
+  countLabel?: string;
   title: string;
   description?: string;
   variant?: HeaderVariant;
 }) {
+  const hasCount = typeof count === 'number' && typeof countLabel === 'string';
   return (
     <header className="relative mb-14 overflow-hidden px-4 py-10 text-center md:py-14">
       {/* 背景点缀：顶部暖光 + 对称走线（按 variant 变化） */}
@@ -83,12 +84,14 @@ export default function PageHeaderV2({
         <HeaderLines variant={variant} mirror />
       </div>
 
-      <p
-        className="relative font-mono text-[11px] font-medium tracking-[0.26em] text-primary"
-        style={{ textTransform: 'uppercase' }}
-      >
-        {count} {countLabel}
-      </p>
+      {hasCount && (
+        <p
+          className="relative font-mono text-[11px] font-medium tracking-[0.26em] text-primary"
+          style={{ textTransform: 'uppercase' }}
+        >
+          {count} {countLabel}
+        </p>
+      )}
       <h1 className="relative mt-4 font-serif text-4xl font-black tracking-tight lg:text-5xl">
         {title}
       </h1>

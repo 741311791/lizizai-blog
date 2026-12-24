@@ -1,7 +1,7 @@
 {
   "nav": {
     "home": "Home",
-    "wiki": "Wiki",
+    "wiki": "Search",
     "ai": "AI",
     "human3": "HUMAN 3.0",
     "cognition": "Cognitive Upgrades",
@@ -172,11 +172,10 @@
     "statsFree": "Forever"
   },
   "archive": {
-    "articles": "Articles",
+    "articles": "articles",
     "title": "Archive",
     "searchPlaceholder": "Search articles...",
     "noResults": "No articles found matching \"{query}\"",
-    "articles": "articles",
     "articleCount": "{count} articles",
     "subtitle": "Browse all articles by date"
   },
@@ -279,19 +278,18 @@
     "viewAll": "View All"
   },
   "wiki": {
-    "title": "Wiki",
-    "subtitle": "Browse and semantically search the Feishu knowledge base",
-    "docCount": "docs",
-    "emptyTitle": "No content yet",
-    "emptyDesc": "Wiki documents will appear here once synced.",
-    "nonDocHint": "Not available online",
+    "title": "Search",
+    "subtitle": "Vector search across all articles and knowledge",
     "breadcrumbLabel": "Wiki navigation",
     "breadcrumbHome": "Home",
     "searchGroup": "Site-wide",
     "searchTypeArticle": "Article",
     "searchTypeWiki": "Wiki",
     "searchLoading": "Searching wiki",
-    "searchError": "Wiki search unavailable"
+    "searchError": "Wiki search unavailable",
+    "searchPlaceholder": "Search articles, daily digests, or just describe what you need…",
+    "searchHint": "Type a question or keywords — vector search across 259 articles and the knowledge base",
+    "searchEmpty": "No matches found — try rephrasing"
   },
   "notFound": {
     "title": "Page Not Found",

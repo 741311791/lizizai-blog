@@ -7,7 +7,7 @@ import { useTranslations } from 'next-intl';
 import { cn } from '@/lib/utils';
 import Logo from '@/components/ui/logo';
 import LanguageSwitcher from '@/components/layout/LanguageSwitcher';
-import { Menu, FileText, Search } from 'lucide-react';
+import { Menu, FileText } from 'lucide-react';
 
 // 动态加载占位：与 MobileNav 触发按钮一致的 i18n 标签
 function MobileNavPlaceholder() {
@@ -109,16 +109,6 @@ export default function Header() {
 
           {/* 操作右侧 */}
           <div className="flex items-center gap-3 shrink-0">
-            {/* 全站搜索入口（⌘K 快捷键的可见触发按钮） */}
-            <button
-              onClick={() => handleSearchOpenChange(true)}
-              className="flex items-center gap-1.5 p-2 text-muted-foreground hover:text-primary transition-colors"
-              aria-label={t('search')}
-              title={t('search')}
-            >
-              <Search className="h-5 w-5" />
-              <kbd className="hidden lg:inline text-[10px] font-medium border border-border rounded px-1 py-0.5 text-muted-foreground/70">⌘K</kbd>
-            </button>
             <LanguageSwitcher />
             <Link href="/subscribe" className="hidden md:inline-flex">
               <span className="text-sm font-medium text-primary border border-primary/40 rounded-lg px-4 py-1.5 transition-[color,background-color,border-color] hover:bg-primary/8 hover:border-primary cursor-pointer">

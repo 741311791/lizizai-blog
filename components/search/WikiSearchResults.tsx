@@ -79,8 +79,8 @@ export function useWikiSearch(lang: string) {
   return { results, loading, error, search };
 }
 
-/** snippet 关键词高亮：按 query 大小写不敏感 split，命中段金色 mark */
-function HighlightSnippet({ text, query }: { text: string; query: string }) {
+/** snippet 关键词高亮：按 query 大小写不敏感 split，命中段金色 mark（SearchDialog 与知识检索页共用） */
+export function HighlightSnippet({ text, query }: { text: string; query: string }) {
   const q = query.trim();
   if (!q) return <>{text}</>;
   const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

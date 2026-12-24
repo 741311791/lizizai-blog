@@ -1,7 +1,7 @@
 {
   "nav": {
     "home": "首页",
-    "wiki": "知识库",
+    "wiki": "知识检索",
     "ai": "AI",
     "human3": "HUMAN 3.0",
     "cognition": "认知提升",
@@ -176,7 +176,6 @@
     "title": "归档",
     "searchPlaceholder": "搜索文章...",
     "noResults": "未找到匹配 \"{query}\" 的文章",
-    "articles": "篇文章",
     "articleCount": "{count} 篇文章",
     "subtitle": "按日期浏览所有文章"
   },
@@ -279,19 +278,18 @@
     "viewAll": "查看全部"
   },
   "wiki": {
-    "title": "知识库",
-    "subtitle": "飞书知识库的站内浏览与语义检索",
-    "docCount": "篇文档",
-    "emptyTitle": "知识库暂无内容",
-    "emptyDesc": "同步完成后即可在此浏览知识库文档。",
-    "nonDocHint": "暂不支持在线查看",
+    "title": "知识检索",
+    "subtitle": "向量检索全站文章与知识库",
     "breadcrumbLabel": "知识库导航",
     "breadcrumbHome": "首页",
     "searchGroup": "全站语义",
     "searchTypeArticle": "文章",
     "searchTypeWiki": "Wiki",
     "searchLoading": "正在检索知识库",
-    "searchError": "知识库检索暂不可用"
+    "searchError": "知识库检索暂不可用",
+    "searchPlaceholder": "搜索文章、日报，或直接描述你想找的内容…",
+    "searchHint": "输入问题或关键词，向量检索全站 259 篇文章与知识库",
+    "searchEmpty": "没有找到相关内容，换个说法试试"
   },
   "notFound": {
     "title": "页面未找到",
