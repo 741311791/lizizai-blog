@@ -12,21 +12,24 @@
 
 ## Phase 1 worker 问答端点（R1/R2/R3/R4/R6）
 
-- [ ] 新增 `src/llm-providers.ts`：PROVIDERS 链配置（§2）+ OpenAI-compatible 客户端（chat.completions，stream）+ failover（顺序尝试 + last-known-good 粘性）+ Workers AI adapter（不传 tools 的退化管线）
+- [ ] **新增依赖（worker）**：`ai`（v5+）、`@ai-sdk/openai-compatible`、`workers-ai`（provider）、`zod` —— Agent 框架 = Vercel AI SDK（design §2）
+- [ ] 新增 `src/llm-providers.ts`：provider 链配置（SiliconFlow/智谱 = `createOpenAICompatible`；兜底 = workers-ai provider）+ failover 薄包装（按序对 `streamText` 尝试 + last-known-good 粘性 + 全链失败返回 null → 降级）
 - [ ] 新增 `src/wiki-ask.ts`：`handleWikiAsk(request, env)`——
   - 校验/限流（5/min/IP 独立桶 + 每日 300 软计数）
-  - 历史裁剪（≤6 条 ≤3000 字）
-  - agent 循环（≤2 轮）：tools=[site_search]（参数 schema：query string）→ 执行检索（复用 wiki-search 检索段，抽出共用函数）→ 结果回填 messages
-  - SSE 响应（meta/tool/delta/done/error 协议）+ 降级 JSON 分支
-- [ ] `src/wiki-search.ts`：抽出检索段为导出函数 `searchSite(env, query, lang): Promise<SearchHit[]>`（**行为零变化**，/wiki/search 与 agent 共用）
+  - 历史裁剪（≤6 条 ≤3000 字）→ 转 AI SDK `ModelMessage[]`
+  - agent：`streamText({ model: failoverModel(env), messages, tools: { site_search: tool({ inputSchema: z.object({query: z.string()}), execute: 检索 }) }, stopWhen: stepCountIs(3), maxOutputTokens: 1024 })`
+  - 来源经 data parts 先行发送（检索完成即发）；响应 `toUIMessageStreamResponse()`（AI SDK data-stream 协议，前端 useChat 原生消费）
+  - 降级分支：failover 全链失败 → JSON `{aiEnabled:false, results:[检索结果]}`
+- [ ] `src/wiki-search.ts`：抽出检索段为导出函数 `searchSite(env, query, lang): Promise<SearchHit[]>`（**行为零变化**，/wiki/search 与 agent 工具共用）
 - [ ] `src/index.ts`：加 `POST /wiki/ask` 路由（CORS/OPTIONS 同现有）
 - [ ] `wrangler.toml`：注释标注新 secrets（SILICONFLOW_API_KEY / ZHIPU_API_KEY，主会话配置）
-- [ ] 单测 `src/__tests__/wiki-ask.test.ts`：failover 顺序与粘性、尖峰/超时切换、agent 循环（tool_call → 检索 → 回答）、历史裁剪、SSE 事件序列、限流、降级分支
+- [ ] 单测 `src/__tests__/wiki-ask.test.ts`：failover 顺序与粘性、尖峰/超时切换、agent 循环（mock model 的 tool_call → 检索 → 回答）、历史裁剪、data-stream 事件、限流、降级分支
 - [ ] 验证门：全套 tsx 绿（含既有回归）+ 定向 tsc + dry-run
 
 ## Phase 2 前端会话 UI（R5，AC4）
 
-- [ ] `WikiSearchView.tsx` 改造为会话视图：消息列表（用户/AI 气泡）+ 输入发送 + 新会话按钮；流式渲染（fetch ReadableStream 逐 SSE 事件）；「正在检索：{query}」过程行；引用来源卡片网格（[n] 对应 + type 徽标 + ◎ chunkHeading + 跳转）
+- [ ] **新增前端依赖**：`@ai-sdk/react`（useChat）
+- [ ] `WikiSearchView.tsx` 改造为会话视图：`useChat({ api })` 托管消息列表/流式渲染/状态；输入发送 + 新会话按钮（reset）；「正在检索：{query}」工具调用部件；引用来源卡片网格（data parts 到达的 [n] 对应 + type 徽标 + ◎ chunkHeading + 跳转）
 - [ ] 降级分支：aiEnabled:false → 回退纯检索列表 + 提示
 - [ ] messages zh/en：会话文案（提问占位/发送/新会话/思考中/正在检索/引用来源）
 - [ ] 验证门：build + lint + dev 截图三张（流式回答中 / 完成含来源卡片 / 空态）
@@ -42,7 +45,7 @@
   - failover 注入：临时撤 SiliconFlow Key → 自动切智谱（日志可见）
   - 限流实测（连发 6 次 → 第 6 次友好提示）
 - [ ] 免费额度对账（三家）+ 凭证审计（Keys 只在 worker secrets）
-- [ ] spec 增补（wiki-ask SSE 协议/failover/agent 循环契约）
+- [ ] spec 增补（AI SDK data-stream 协议/failover/agent 循环契约）
 - [ ] AC 终对账 + 任务归档
 
 ## 验证命令
@@ -55,7 +58,7 @@ npx wrangler deploy --dry-run
 # 前端
 npm run build && npm run lint
 # 线上验收
-curl -N -X POST https://sync.lizizai.xyz/wiki/ask -H "Content-Type: application/json" -d '{"question":"…","history":[]}'
+curl -N -X POST https://sync.lizizai.xyz/wiki/ask -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"…"}]}'
 ```
 
 ## 高风险文件

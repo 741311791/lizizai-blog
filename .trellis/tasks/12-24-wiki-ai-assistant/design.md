@@ -23,19 +23,27 @@ worker /wiki/ask（公开 + CORS + 限流 5/min/IP + 问题 ≤200 字符 + 历�
 - **服务端零会话状态**：worker 不存任何对话数据（无 KV/D1），历史全靠客户端回传——「不存储对话历史」由架构保证
 - tool_call 的检索结果**不进历史**（客户端只存 role/content 摘要），服务端当轮内使用后即弃
 
-## 2. Agent 框架选型：**无框架，手写轻量循环**（明确决策）
+## 2. Agent 框架选型：**Vercel AI SDK（`ai` v5+）**（2026-12-25 修订：应用户要求必须有框架）
 
-**选型结论**：不引入 LangChain / Vercel AI SDK / Cloudflare Agents 等任何 Agent 框架，agent 循环以约 100 行手写代码实现在 `wiki-ask.ts`。
+**选型结论**：采用 **Vercel AI SDK** 作为 Agent 框架——TS 原生、edge 兼容（官方确认可在 Cloudflare Workers 运行）、TS agent 框架中最轻量（LangGraph 偏重且不适合边缘；Mastra 底层基于 AI SDK 但附带 memory/workflows 我们不需要且与「不存储对话历史」冲突）。
 
-**理由（本场景的四个特殊性使框架成为负资产）**：
-1. **运行时**：Cloudflare Workers 边缘运行时——LangChain.js 等依赖 Node API 的框架兼容性差、bundle 膨胀；项目既有 worker 零新依赖是既定约束
-2. **Agent 形态极简**：单一工具（`site_search`）+ ≤2 轮循环 + 无状态——框架的核心价值（多工具编排、复杂状态机、记忆管理）在此无处发挥
-3. **职责已有对应物**：工具注册=OpenAI function calling 原生协议（SiliconFlow/智谱原生支持 function calling）；provider 抽象=自研 failover adapter（三平台统一 OpenAI 兼容形态）；记忆=客户端携带（服务端无状态是硬需求，框架的 memory 抽象反而冲突）
-4. **SSE 协议自有**：meta/tool/delta/done 事件是本站自定义协议（含来源与检索过程可见性），框架的流式事件模型需要适配而非直接用
+**框架职责（替换原手写循环的全部对应物）**：
+| 职责 | AI SDK 能力 |
+|---|---|
+| Agent 循环（工具调用 ≤N 步） | `streamText({ tools, stopWhen: stepCountIs(3) })` ——SDK 自动执行工具并把结果回喂模型（v5 用 stopWhen，取代旧 maxSteps） |
+| 工具定义 | `tool({ description, inputSchema (zod), execute })` |
+| 流式输出 | `textStream` / `fullStream`（原生 SSE 友好） |
+| 多轮上下文 | `messages` 直接传入（客户端携带，服务端仍零存储） |
+| 前端流式 UI | `@ai-sdk/react` 的 `useChat`（消息列表/流式/工具调用部件渲染全部托管） |
+| 提供商 | `createOpenAICompatible`（SiliconFlow/Zhipu）+ `workers-ai` provider（兜底）——**failover 链保留**，薄包装按序尝试三家 |
 
-**若未来需要框架**（工具增多/多轮编排复杂化/需要人审节点）：优先评估 **Vercel AI SDK**（`ai` 包，edge 兼容、TS 原生、provider 生态最全，可在 Workers 运行时使用）；LangChain.js 不推荐（重且边缘兼容差）。届时替换范围收敛在 `wiki-ask.ts` 单文件。
+**新增依赖**：`ai`、`@ai-sdk/react`、`@ai-sdk/openai-compatible`、`workers-ai`（provider）、`zod`（工具 schema）——「必须有框架」约束下的合理依赖面；LangChain.js/Mastra 不选（重/边缘兼容弱/Mastra 与需求重叠且更重）。
 
-**手写循环的职责清单**（实现对照）：工具 schema 注册=OpenAI `tools:[{type:'function',...}]` 原生格式；循环控制=≤2 轮 + 块数预算；工具执行=`site_search(query)` 调用 §检索函数；failover=llm-providers.ts 链式切换 + last-known-good 粘性；会话裁剪=§4 预算规则。
+**failover 适配**：AI SDK 无内置多提供商 failover——保留自研薄包装（按链序对 `streamText` 逐 provider 尝试，失败切下一家 + last-known-good 粘性），约 30 行。
+
+**协议变化**：自定义 meta/tool/delta/done SSE 协议 → AI SDK **data-stream 协议**（`useChat` 原生消费；来源与检索过程经 data parts 发送）。前端从手写 SSE 解析改为 `useChat`，代码量净减。
+
+**旧方案存档**：无框架手写循环（含逐 provider failover 包装 + 自定义 SSE）作为被否决备选记录在 git 历史（本文件上一版本）。
 
 ## 3. 提供商故障转移链（R2 核心）
 
@@ -53,17 +61,12 @@ PROVIDERS = [
 - 全部 OpenAI-compatible 意味着**工具调用（function calling）协议统一**：`tools:[{type:'function', function:{name:'site_search',...}}]`；Workers AI adapter 对 tools 支持有限 → 兜底线不传 tools（直接检索后回答的退化路径）
 - Key 缺失的 provider 直接跳过——**任何一把 Key 到位即可用，全缺 = 纯检索降级模式**（部署不阻塞）
 
-## 4. SSE 事件协议（`POST /wiki/ask`，text/event-stream）
+## 4. 流式协议（`POST /wiki/ask`）——AI SDK data-stream 协议
 
-```
-data: {"type":"meta","aiEnabled":true,"provider":"siliconflow","sources":[...]}   ← 首事件
-data: {"type":"tool","query":"AI Agent 落地 实践"}                                  ← agent 触发检索时（前端显示检索过程）
-data: {"type":"delta","text":"…"}                                                  ← N 次（增量回答文本）
-data: {"type":"done","sources":[...]}                                              ← 收尾（完整来源列表）
-data: {"type":"error","message":"…","fallback":{检索结果JSON}}                      ← 异常/降级（附检索结果）
-```
-
-- 降级模式（全链失败或无任何 Key）：非 SSE JSON `{aiEnabled:false, results:[检索结果]}`——前端回退纯检索列表
+- 响应为 AI SDK 标准 **data-stream** 流（`streamText().toUIMessageStreamResponse()`），前端 `useChat` 原生消费——不再手写 SSE 事件解析
+- 检索完成即发来源：经 streamText 的 data parts（`createUIMessageStream` + `writer.write({type:'data', ...})`）——来源先于正文可见
+- agent 工具调用过程：tool-call parts 由 SDK 自动承载（前端渲染「正在检索：{query}」）
+- 降级模式（全链失败或无任何 Key）：非流式 JSON `{aiEnabled:false, results:[检索结果]}`——前端回退纯检索列表
 
 ## 5. 上下文裁剪（R1 的预算规则）
 
@@ -83,9 +86,8 @@ data: {"type":"error","message":"…","fallback":{检索结果JSON}}            
 
 ## 7. 前端（R5）
 
-- `WikiSearchView` → 会话视图：消息列表（用户气泡右 / AI 气泡左带「AI」标）、输入框 + 发送、新会话按钮
-- 流式：fetch ReadableStream 逐事件处理（meta→来源预置、tool→检索过程行、delta→追加文本、done→来源定稿）
-- 引用来源卡片：回答下方网格（[n] 编号、type 徽标、title、◎ chunkHeading、点击跳 url）
+- `WikiSearchView` → 会话视图：`@ai-sdk/react` 的 **`useChat`** 托管——消息列表（用户/AI 气泡）、输入发送、流式渲染、工具调用部件、新会话按钮（reset）
+- 引用来源卡片：回答下方网格（[n] 编号、type 徽标、title、◎ chunkHeading、点击跳 url）——来源经 data parts 到达前端
 - 降级：aiEnabled:false → 回退纯检索列表交互 + 提示
 - 「正在检索：{query}」过程行：agent 工具调用透明化（用户看到 AI 在查什么）
 
@@ -99,9 +101,10 @@ data: {"type":"error","message":"…","fallback":{检索结果JSON}}            
 
 | 决策 | 备选 | 理由 |
 |---|---|---|
+| **Vercel AI SDK 作 Agent 框架** | 无框架手写 / LangChain.js / Mastra / Cloudflare Agents | 用户要求必须有框架；AI SDK 是 TS 框架中最轻量且 edge 兼容（官方确认 Workers 可用）；agent 循环/工具/流式/前端 UI 全托管；LangGraph 太重不适配边缘；Mastra 附带 memory 与「不存历史」冲突；Cloudflare Agents 依赖 Durable Objects（无状态需求下多余） |
 | 提供商故障转移链 | 单选某个免费平台 | 用户实测 glm-4-flash 常失败；免费平台各有配额风险，failover 是可靠性问题的结构性解法 |
 | 客户端携带历史 | 服务端 KV 存会话 | 「不存储对话历史」硬需求；无状态 worker 最简；代价：每请求多传上下文（≤3000 字，可接受） |
-| 工具循环 ≤2 轮 | 不限制 | 防失控成本；RAG 场景 1 次改写检索 + 1 次回答足够 |
+| 工具循环 ≤2 轮（stopWhen stepCountIs(3)） | 不限制 | 防失控成本；RAG 场景 1 次改写检索 + 1 次回答足够 |
 | Workers AI 作末位兜底 | 只用外部平台 | 零 Key 可用性保证；中文弱但聊胜于无（或直接降级检索） |
 | function calling 统一 OpenAI 形态 | 自定义协议 | SiliconFlow/智谱原生兼容，一套代码三家通吃 |
 
