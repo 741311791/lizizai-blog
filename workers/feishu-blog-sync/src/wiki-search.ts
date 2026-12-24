@@ -98,7 +98,8 @@ export interface WikiSearchResult {
   slug: string;
   title: string;
   path: string; // " › " join 的面包屑字符串（wiki 契约）；article 无面包屑，置空串
-  snippet: string;
+  snippet: string; // 清洗后的命中分块正文（剥结构噪音）
+  chunkHeading?: string; // 命中分块的标题链（如「今日概览 › 头部厂商动态」），前端展示命中位置
   score: number; // 保留 4 位小数
   url: string; // 按 type 路由：article → /{lang}/article/{slug}，wiki → /{lang}/wiki/{slug}
   type: SearchHitType;
@@ -253,23 +254,49 @@ async function resolveHit(
 }
 
 /**
- * 读 chunks.json 取目标块（命中分块优先，缺失退首块）文本前 ~120 字；失败返回空串
- * （不阻塞结果）。路径按 type 分流：wiki → wiki/{slug}/，article → articles/{category}/{slug}/
+ * 清洗 chunk 文本为可读 snippet：剥掉标题前缀行（「…」）、分隔线（三个 - / 星 / 下划线）、
+ * 行首 markdown 标记（#/＞），压缩空白后取前 SNIPPET_LEN 字符。
+ * 块文本带 `「标题链」\n` 前缀（分块契约），直接切片会全是结构噪音（线上实测教训）。
+ */
+function cleanChunkSnippet(text: string): string {
+  const lines = text
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 0)
+    .filter(l => !/^[-*_]{3,}$/.test(l))                // 分隔线
+    .filter((l, i, arr) => !(i === 0 && /^「.*」$/.test(l))); // 首行标题前缀
+  return lines
+    .map(l => l.replace(/^#+\s*/, '').replace(/^[>*)\s]+/, ''))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, SNIPPET_LEN);
+}
+
+/** 从 chunk 文本解析标题链（与分块前缀「A › B」同构），供前端展示命中位置 */
+function chunkHeadingOf(text: string): string {
+  const m = text.match(/^「([^」]+)」/);
+  return m ? m[1].trim() : '';
+}
+
+/**
+ * 读 chunks.json 取目标块（命中分块优先，缺失退首块）→ {snippet(清洗后正文), chunkHeading(标题链)}；
+ * 失败返回空串（不阻塞结果）。路径按 type 分流：wiki → wiki/{slug}/，article → articles/{category}/{slug}/
  * （路径含 category 段；category 缺失无法定位，置空）。
  */
-async function fetchSnippet(env: WikiSearchEnv, base: string, hit: ResolvedHit): Promise<string> {
+async function fetchSnippet(env: WikiSearchEnv, base: string, hit: ResolvedHit): Promise<{ snippet: string; chunkHeading: string }> {
   try {
     const key = hit.type === 'article'
       ? (hit.category ? `${base}/articles/${hit.category}/${hit.slug}/chunks.json` : '')
       : `${base}/wiki/${hit.slug}/chunks.json`;
-    if (!key) return '';
+    if (!key) return { snippet: '', chunkHeading: '' };
     const data = await readR2Json<{ chunks?: WikiChunk[] }>(env.R2, key);
     const chunks = data?.chunks ?? [];
     const chunk = (hit.chunkIdx >= 0 ? chunks.find(c => c.idx === hit.chunkIdx) : undefined) ?? chunks[0];
-    if (!chunk?.text) return '';
-    return chunk.text.slice(0, SNIPPET_LEN);
+    if (!chunk?.text) return { snippet: '', chunkHeading: '' };
+    return { snippet: cleanChunkSnippet(chunk.text), chunkHeading: chunkHeadingOf(chunk.text) };
   } catch {
-    return '';
+    return { snippet: '', chunkHeading: '' };
   }
 }
 
@@ -353,7 +380,9 @@ export async function handleWikiSearch(request: Request, env: WikiSearchEnv): Pr
   );
 
   const results: WikiSearchResult[] = deduped.map((hit, i) => {
-    const snippet = snippetResults[i].status === 'fulfilled' ? (snippetResults[i] as PromiseFulfilledResult<string>).value : '';
+    const { snippet, chunkHeading } = snippetResults[i].status === 'fulfilled'
+      ? (snippetResults[i] as PromiseFulfilledResult<{ snippet: string; chunkHeading: string }>).value
+      : { snippet: '', chunkHeading: '' };
     const item: WikiSearchResult = {
       slug: hit.slug,
       title: hit.title,
@@ -363,6 +392,8 @@ export async function handleWikiSearch(request: Request, env: WikiSearchEnv): Pr
       url: resultUrl(lang, hit.type, hit.slug),
       type: hit.type,
     };
+    // chunkHeading = 命中分块的标题链（如「今日概览 › 头部厂商动态」），前端展示命中位置
+    if (chunkHeading) item.chunkHeading = chunkHeading;
     // category 仅 article 结果携带（wiki 结果不出现该字段）
     if (hit.type === 'article' && hit.category) item.category = hit.category;
     return item;

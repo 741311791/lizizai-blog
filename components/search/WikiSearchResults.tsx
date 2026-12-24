@@ -24,6 +24,7 @@ export interface WikiSearchResultItem {
   title: string;
   path: string; // " › " join 的面包屑；article 无面包屑，端点置空串
   snippet: string;
+  chunkHeading?: string; // 命中分块的标题链（端点清洗后提供；缺失=无正文可定位）
   score: number;
   url: string; // 端点按 type 生成：/{lang}/article/{slug} 或 /{lang}/wiki/{slug}
   category?: string; // article 专用：分类 slug（wiki 结果不带此字段）
@@ -183,6 +184,12 @@ export default function WikiSearchResults({ results, loading, error, query, onSe
                   </span>
                 )}
               </div>
+              {/* 命中位置：命中分块的标题链（如「今日概览 › 头部厂商动态」）——回答"命中了哪一段" */}
+              {'chunkHeading' in result && result.chunkHeading && (
+                <p className="mt-1 truncate font-mono text-[10px] uppercase tracking-[0.12em] text-primary/70">
+                  ◎ {result.chunkHeading}
+                </p>
+              )}
               {result.snippet && (
                 <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
                   <HighlightSnippet text={result.snippet} query={query} />
