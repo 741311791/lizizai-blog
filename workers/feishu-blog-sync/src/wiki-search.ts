@@ -18,10 +18,18 @@
  *
  * CORS：白名单（生产域 + 本地 dev），预检 OPTIONS 204。
  * 限流：per-IP 内存令牌桶（isolate 级，简单防刷；重启/换 isolate 即重置——MVP 可接受）。
+ *
+ * 检索内核抽取（12-24 AI 问答助手）：embed → Vectorize → 解析/过滤/去重 → 读命中块 这一段
+ * 抽成 `searchSite(env, query, lang)`，返回「已解析命中 + 原始块文本」（SiteHit）。
+ * 本端点（/wiki/search）与 AI 问答的工具 site_search 共用同一个内核——检索逻辑只此一份。
+ * /wiki/search 的对外输出（字段、顺序、snippet 清洗与 120 字截断、错误码）保持逐字节不变：
+ * 内核只多给原始块文本，本端点继续套自己的 snippet 清洗；错误经 SearchStageError 映射回原有 500 文案。
  */
 
 import { type R2Bucket } from './sync';
 import { type AiBinding, type VectorizeBinding, type WikiChunk } from './wiki-vector';
+import { corsHeadersFor } from './lib/cors';
+import { createTokenBucket } from './lib/token-bucket';
 
 export interface WikiSearchEnv {
   R2: R2Bucket;
@@ -39,54 +47,17 @@ const SNIPPET_LEN = 120;
 const MIN_QUERY_LEN = 2;
 const LANG_WHITELIST = ['zh', 'en'] as const;
 
-/** CORS 白名单：生产域精确匹配 + 本地 dev 主机名不限端口（dev server 端口可能漂移，如 3001） */
-const CORS_ORIGINS = new Set([
-  'https://lizizai.xyz',
-  'https://www.lizizai.xyz',
-]);
-const CORS_LOCAL_HOSTS = new Set(['localhost', 'cover.localhost', '127.0.0.1']);
-
-function isAllowedOrigin(origin: string | null): boolean {
-  if (!origin) return false;
-  if (CORS_ORIGINS.has(origin)) return true;
-  try {
-    const u = new URL(origin);
-    return u.protocol === 'http:' && CORS_LOCAL_HOSTS.has(u.hostname);
-  } catch {
-    return false;
-  }
-}
-
-/** 令牌桶：10 次/分钟/IP */
+/** 令牌桶：10 次/分钟/IP（本端点独占的桶；/wiki/ask 另有自己的桶，额度互不挤占） */
 const RATE_LIMIT = 10;
 const RATE_WINDOW_MS = 60_000;
 const RATE_BUCKETS_MAX = 5_000; // 超过则清理满桶，防 Map 无界增长
 
 // ─── 限流（isolate 内存，简单令牌桶） ───
 
-const rateBuckets = new Map<string, { tokens: number; updated: number }>();
+const rateBucket = createTokenBucket(RATE_LIMIT, RATE_WINDOW_MS, RATE_BUCKETS_MAX);
 
 function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const refillPerMs = RATE_LIMIT / RATE_WINDOW_MS;
-
-  if (rateBuckets.size > RATE_BUCKETS_MAX) {
-    for (const [key, b] of rateBuckets) {
-      if (b.tokens >= RATE_LIMIT && now - b.updated > RATE_WINDOW_MS) rateBuckets.delete(key);
-    }
-  }
-
-  const bucket = rateBuckets.get(ip);
-  if (!bucket) {
-    // 首次访问消耗 1 个令牌
-    rateBuckets.set(ip, { tokens: RATE_LIMIT - 1, updated: now });
-    return true;
-  }
-  bucket.tokens = Math.min(RATE_LIMIT, bucket.tokens + (now - bucket.updated) * refillPerMs);
-  bucket.updated = now;
-  if (bucket.tokens < 1) return false;
-  bucket.tokens -= 1;
-  return true;
+  return rateBucket.check(ip);
 }
 
 // ─── 响应契约 ───
@@ -156,18 +127,6 @@ export function mergeDedupeHits(hits: ResolvedHit[]): ResolvedHit[] {
 }
 
 // ─── 内部工具 ───
-
-/** 按请求 Origin 解析 CORS 头：白名单命中回显 origin；无 Origin（curl/SSR）不下发 ACAO */
-function corsHeadersFor(request: Request): Record<string, string> {
-  const origin = request.headers.get('Origin');
-  if (!isAllowedOrigin(origin)) return {};
-  return {
-    'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    Vary: 'Origin',
-  };
-}
 
 function json(body: unknown, status: number, cors: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -280,30 +239,185 @@ function chunkHeadingOf(text: string): string {
 }
 
 /**
- * 读 chunks.json 取目标块（命中分块优先，缺失退首块）→ {snippet(清洗后正文), chunkHeading(标题链)}；
+ * 读 chunks.json 取目标块原文（命中分块优先，缺失退首块）→ {chunkText(原始块文本), chunkHeading(标题链)}；
  * 失败返回空串（不阻塞结果）。路径按 type 分流：wiki → wiki/{slug}/，article → articles/{category}/{slug}/
  * （路径含 category 段；category 缺失无法定位，置空）。
+ * 块文本带 `「标题链」\n` 前缀（分块契约）——/wiki/search 经 cleanChunkSnippet 剥掉；
+ * AI 问答把原文直接给模型（标题链是有用的定位信息）。
  */
-async function fetchSnippet(env: WikiSearchEnv, base: string, hit: ResolvedHit): Promise<{ snippet: string; chunkHeading: string }> {
+async function fetchChunk(env: WikiSearchEnv, base: string, hit: ResolvedHit): Promise<{ chunkText: string; chunkHeading: string }> {
   try {
     const key = hit.type === 'article'
       ? (hit.category ? `${base}/articles/${hit.category}/${hit.slug}/chunks.json` : '')
       : `${base}/wiki/${hit.slug}/chunks.json`;
-    if (!key) return { snippet: '', chunkHeading: '' };
+    if (!key) return { chunkText: '', chunkHeading: '' };
     const data = await readR2Json<{ chunks?: WikiChunk[] }>(env.R2, key);
     const chunks = data?.chunks ?? [];
     const chunk = (hit.chunkIdx >= 0 ? chunks.find(c => c.idx === hit.chunkIdx) : undefined) ?? chunks[0];
-    if (!chunk?.text) return { snippet: '', chunkHeading: '' };
-    return { snippet: cleanChunkSnippet(chunk.text), chunkHeading: chunkHeadingOf(chunk.text) };
+    if (!chunk?.text) return { chunkText: '', chunkHeading: '' };
+    return { chunkText: chunk.text, chunkHeading: chunkHeadingOf(chunk.text) };
   } catch {
-    return { snippet: '', chunkHeading: '' };
+    return { chunkText: '', chunkHeading: '' };
   }
+}
+
+// ─── 检索内核（/wiki/search 与 AI 问答工具共用；导出供单测） ───
+
+/** lang 白名单（缺省 zh）：查询参数非法值一律回落 zh，不报错 */
+export function resolveLang(rawLang: string | null | undefined): string {
+  return (LANG_WHITELIST as readonly string[]).includes(rawLang ?? '') ? rawLang! : 'zh';
+}
+
+/**
+ * 检索阶段错误：embed / vectorize 两步失败时抛出，调用方按 stage 映射成各自的错误响应
+ * （/wiki/search → 500 固定文案；AI 问答 → 工具返回「检索失败」并继续降级）。
+ */
+export class SearchStageError extends Error {
+  readonly stage: 'embed' | 'vector';
+  readonly cause: unknown;
+  constructor(stage: 'embed' | 'vector', cause: unknown) {
+    super(`${stage} failed`);
+    this.name = 'SearchStageError';
+    this.stage = stage;
+    this.cause = cause;
+  }
+}
+
+/**
+ * 已解析命中 + 原始块文本（内核的输出形状）。
+ * /wiki/search 把它映射成 WikiSearchResult（snippet 清洗 + 120 字截断）；
+ * AI 问答取 chunkText（≤500 字）作 RAG 上下文——两者取的是同一份检索结果的不同投影。
+ */
+export interface SiteHit {
+  slug: string;
+  title: string;
+  path: string; // " › " join 的面包屑字符串（wiki 契约）；article 置空串
+  nodeToken: string;
+  chunkIdx: number;
+  score: number; // Vectorize 原始分（未取整）
+  type: SearchHitType;
+  category?: string; // article 专用
+  url: string; // 按 lang 与 type 生成的站内跳转地址
+  chunkText: string; // 命中块原始文本（含「标题链」前缀行）；未取或读取失败 = ''
+  chunkHeading: string; // 命中块的标题链（如「今日概览 › 头部厂商动态」）；无则 ''
+}
+
+export interface SearchSiteOptions {
+  /**
+   * 只为前 N 条命中读取块文本（其余条目的 chunkText 为空串）。
+   * /wiki/search 不传（全部读取，与抽取前一致）；AI 问答传 6——每次检索的子请求预算是
+   * embed 1 + vectorize 1 + ≤6 次 R2 读，不能为 20 条候选各读一次 chunks.json。
+   */
+  maxChunks?: number;
+}
+
+/**
+ * 全站语义检索内核：embed(query) → Vectorize topK 20 → 解析命中（metadata 优先，缺失兜底 wiki.json）
+ * → 低分过滤（score < MIN_SCORE 丢弃）→ 按 type:slug 去重取最高分、score 降序 → 并行读命中块。
+ *
+ * 行为与抽取前的 /wiki/search 完全一致（含早退：无命中 / 全被过滤时返回 []，不产生 R2 块读取）。
+ * 失败只以 SearchStageError 抛出（embed / vectorize 两步）；单条块读取失败不抛，对应 chunkText 为空串。
+ */
+export async function searchSite(
+  env: WikiSearchEnv,
+  query: string,
+  lang: string,
+  options: SearchSiteOptions = {}
+): Promise<SiteHit[]> {
+  const base = env.R2_BASE_PATH || 'blog-data';
+
+  // embed query（失败 → SearchStageError('embed')）
+  let vector: number[];
+  try {
+    vector = await embedQuery(env.AI, query);
+  } catch (err) {
+    throw new SearchStageError('embed', err);
+  }
+
+  // Vectorize 查询（失败 → SearchStageError('vector')）：binding 签名 query(vector, options)——vector 首参、选项次参
+  // （线上实测 2026-12-20：单对象入参会报 "expected 1024 dimensions, got 0"）
+  let matches: Array<{ id: string; score: number; metadata?: Record<string, string | number | boolean> }>;
+  try {
+    const res = await env.VECTORIZE.query(vector, {
+      topK: TOP_K,
+      returnValues: false,
+      returnMetadata: 'all',
+    });
+    matches = res?.matches ?? [];
+  } catch (err) {
+    throw new SearchStageError('vector', err);
+  }
+
+  if (matches.length === 0) return [];
+
+  // 解析命中（metadata 优先，缺失兜底 wiki.json），低分过滤
+  const wikiIndexKey = `${base}/wiki.json`;
+  const resolved = await Promise.all(matches.map(m => resolveHit(m, wikiIndexKey, env)));
+  const filtered = resolved
+    .filter((h): h is ResolvedHit => h !== null && h.score >= MIN_SCORE);
+
+  // 合并混排（R4）：article + wiki 单一列表按 score 降序（不分组）；
+  // 去重 key = type:slug（article 与 wiki slug 可能撞名）
+  const deduped = mergeDedupeHits(filtered);
+
+  // 全被过滤 → 空数组（不为凑数放宽）
+  if (deduped.length === 0) return [];
+
+  // 命中块并行组装（按 type 各自路径取 chunks.json；单个失败置空，不阻塞）
+  const chunkLimit = options.maxChunks != null && options.maxChunks >= 0 ? options.maxChunks : deduped.length;
+  const chunkResults = await Promise.allSettled(
+    deduped.map((hit, i) => (i < chunkLimit ? fetchChunk(env, base, hit) : Promise.resolve({ chunkText: '', chunkHeading: '' })))
+  );
+
+  return deduped.map((hit, i) => {
+    const { chunkText, chunkHeading } = chunkResults[i].status === 'fulfilled'
+      ? (chunkResults[i] as PromiseFulfilledResult<{ chunkText: string; chunkHeading: string }>).value
+      : { chunkText: '', chunkHeading: '' };
+    const siteHit: SiteHit = {
+      slug: hit.slug,
+      title: hit.title,
+      path: hit.path,
+      nodeToken: hit.nodeToken,
+      chunkIdx: hit.chunkIdx,
+      score: hit.score,
+      type: hit.type,
+      url: resultUrl(lang, hit.type, hit.slug),
+      chunkText,
+      chunkHeading,
+    };
+    // category 仅 article 命中携带（wiki 命中不出现该字段）
+    if (hit.type === 'article' && hit.category) siteHit.category = hit.category;
+    return siteHit;
+  });
+}
+
+/**
+ * SiteHit → /wiki/search 的对外结果形状（纯函数）：snippet = 清洗后的 120 字摘要，score 取 4 位小数。
+ * /wiki/search 与 /wiki/ask 的降级 JSON 共用——降级结果与搜索结果「同形」由构造保证。
+ */
+export function toWikiSearchResults(hits: SiteHit[]): WikiSearchResult[] {
+  return hits.map(hit => {
+    const item: WikiSearchResult = {
+      slug: hit.slug,
+      title: hit.title,
+      path: hit.path,
+      snippet: cleanChunkSnippet(hit.chunkText),
+      score: Math.round(hit.score * 10000) / 10000,
+      url: hit.url,
+      type: hit.type,
+    };
+    // chunkHeading = 命中分块的标题链（如「今日概览 › 头部厂商动态」），前端展示命中位置
+    if (hit.chunkHeading) item.chunkHeading = hit.chunkHeading;
+    // category 仅 article 结果携带（wiki 结果不出现该字段）
+    if (hit.type === 'article' && hit.category) item.category = hit.category;
+    return item;
+  });
 }
 
 // ─── 主处理 ───
 
 export async function handleWikiSearch(request: Request, env: WikiSearchEnv): Promise<Response> {
-  const cors = corsHeadersFor(request);
+  const cors = corsHeadersFor(request, 'GET, OPTIONS');
 
   // 预检：白名单 CORS + 204（置于本路由内，避免吃全局 '*' 预检）
   if (request.method === 'OPTIONS') {
@@ -320,8 +434,7 @@ export async function handleWikiSearch(request: Request, env: WikiSearchEnv): Pr
   if (q.length < MIN_QUERY_LEN) {
     return json({ error: 'query too short (min 2 chars)' }, 400, cors);
   }
-  const rawLang = url.searchParams.get('lang') ?? 'zh';
-  const lang = (LANG_WHITELIST as readonly string[]).includes(rawLang) ? rawLang : 'zh';
+  const lang = resolveLang(url.searchParams.get('lang'));
 
   // 限流：per-IP 10 次/分钟
   const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
@@ -329,75 +442,24 @@ export async function handleWikiSearch(request: Request, env: WikiSearchEnv): Pr
     return json({ error: 'rate limited (10 req/min)' }, 429, { ...cors, 'Retry-After': '60' });
   }
 
-  const base = env.R2_BASE_PATH || 'blog-data';
-
-  // embed query（失败 500）
-  let vector: number[];
+  // 检索内核：embed → Vectorize → 解析/过滤/去重 → 读命中块（见 searchSite）。
+  // 两步失败映射回抽取前的固定 500 文案；其余异常照旧向上抛（与抽取前一致）
+  let hits: SiteHit[];
   try {
-    vector = await embedQuery(env.AI, q);
+    hits = await searchSite(env, q, lang);
   } catch (err) {
-    console.error(`[wiki-search] embed 失败: ${err}`);
-    return json({ error: 'embedding failed' }, 500, cors);
+    if (err instanceof SearchStageError) {
+      if (err.stage === 'embed') {
+        console.error(`[wiki-search] embed 失败: ${err.cause}`);
+        return json({ error: 'embedding failed' }, 500, cors);
+      }
+      console.error(`[wiki-search] vectorize query 失败: ${err.cause}`);
+      return json({ error: 'vector search failed' }, 500, cors);
+    }
+    throw err;
   }
 
-  // Vectorize 查询（失败 500）：binding 签名 query(vector, options)——vector 首参、选项次参
-  // （线上实测 2026-12-20：单对象入参会报 "expected 1024 dimensions, got 0"）
-  let matches: Array<{ id: string; score: number; metadata?: Record<string, string | number | boolean> }>;
-  try {
-    const res = await env.VECTORIZE.query(vector, {
-      topK: TOP_K,
-      returnValues: false,
-      returnMetadata: 'all',
-    });
-    matches = res?.matches ?? [];
-  } catch (err) {
-    console.error(`[wiki-search] vectorize query 失败: ${err}`);
-    return json({ error: 'vector search failed' }, 500, cors);
-  }
-
-  if (matches.length === 0) {
-    return json({ query: q, results: [], total: 0 } satisfies WikiSearchResponse, 200, cors);
-  }
-
-  // 解析命中（metadata 优先，缺失兜底 wiki.json），低分过滤
-  const wikiIndexKey = `${base}/wiki.json`;
-  const resolved = await Promise.all(matches.map(m => resolveHit(m, wikiIndexKey, env)));
-  const filtered = resolved
-    .filter((h): h is ResolvedHit => h !== null && h.score >= MIN_SCORE);
-
-  // 合并混排（R4）：article + wiki 单一列表按 score 降序（不分组）；
-  // 去重 key = type:slug（article 与 wiki slug 可能撞名）
-  const deduped = mergeDedupeHits(filtered);
-
-  // 全被过滤 → 空数组（不为凑数放宽）
-  if (deduped.length === 0) {
-    return json({ query: q, results: [], total: 0 } satisfies WikiSearchResponse, 200, cors);
-  }
-
-  // 片段并行组装（按 type 各自路径取 chunks.json；单个失败 snippet 置空，不阻塞）
-  const snippetResults = await Promise.allSettled(
-    deduped.map(hit => fetchSnippet(env, base, hit))
-  );
-
-  const results: WikiSearchResult[] = deduped.map((hit, i) => {
-    const { snippet, chunkHeading } = snippetResults[i].status === 'fulfilled'
-      ? (snippetResults[i] as PromiseFulfilledResult<{ snippet: string; chunkHeading: string }>).value
-      : { snippet: '', chunkHeading: '' };
-    const item: WikiSearchResult = {
-      slug: hit.slug,
-      title: hit.title,
-      path: hit.path,
-      snippet,
-      score: Math.round(hit.score * 10000) / 10000,
-      url: resultUrl(lang, hit.type, hit.slug),
-      type: hit.type,
-    };
-    // chunkHeading = 命中分块的标题链（如「今日概览 › 头部厂商动态」），前端展示命中位置
-    if (chunkHeading) item.chunkHeading = chunkHeading;
-    // category 仅 article 结果携带（wiki 结果不出现该字段）
-    if (hit.type === 'article' && hit.category) item.category = hit.category;
-    return item;
-  });
-
+  // 对外形状：snippet 清洗 + 120 字截断、score 4 位小数（无命中 / 全被过滤时 results 为空数组）
+  const results = toWikiSearchResults(hits);
   return json({ query: q, results, total: results.length } satisfies WikiSearchResponse, 200, cors);
 }

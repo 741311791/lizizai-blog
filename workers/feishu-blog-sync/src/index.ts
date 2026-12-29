@@ -7,6 +7,8 @@
  * - /debug/feishu  调试飞书文件夹结构
  * - /wiki/reindex  消费 wiki/article 双向量 delta → embed + Vectorize（SYNC_TOKEN，POST）
  * - /debug/wiki    wiki+article 索引/分块/向量计数核对（SYNC_TOKEN，GET）
+ * - /wiki/search   全站语义搜索（公开，GET；限流）
+ * - /wiki/ask      知识检索页 AI 问答（公开，POST；流式 + 限流；LLM 可选）
  */
 
 import { type SyncEnv, type R2Bucket } from './sync';
@@ -29,6 +31,10 @@ export interface Env {
   // wiki 向量管线（Phase 2）：wrangler.toml [ai] / [vectorize] binding
   AI: AiBinding;
   VECTORIZE: VectorizeBinding;
+  // AI 问答（/wiki/ask）的 LLM provider Key：都是可选的——任何一把到位即可用，
+  // 全缺时端点走 Workers AI 兜底 / 纯检索降级，部署不阻塞
+  SILICONFLOW_API_KEY?: string;
+  ZHIPU_API_KEY?: string;
 }
 
 export default {
@@ -40,6 +46,13 @@ export default {
     if (url.pathname === '/wiki/search') {
       const { handleWikiSearch } = await import('./wiki-search');
       return handleWikiSearch(request, env);
+    }
+
+    // AI 问答（12-24 R1）：公开 POST 端点（AI SDK UI message stream；自带白名单 CORS + OPTIONS 204）。
+    // 同样置于全局 OPTIONS 之前（Origin 白名单）；动态 import 使 ai 等 LLM 依赖只在问答请求时加载
+    if (url.pathname === '/wiki/ask') {
+      const { handleWikiAsk } = await import('./wiki-ask');
+      return handleWikiAsk(request, env);
     }
 
     if (request.method === 'OPTIONS') {

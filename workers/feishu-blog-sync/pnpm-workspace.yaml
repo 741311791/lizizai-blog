@@ -4,3 +4,5 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: false
+# 不写 minimumReleaseAgeExclude：pnpm 11 默认只装发布满 24 小时的版本（供应链防护）。
+# AI SDK 发布很频繁，要新版本就等它过这个门槛，不要用放行清单绕过去。
