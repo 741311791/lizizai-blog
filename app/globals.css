@@ -97,6 +97,52 @@
     animation: status-enter 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
+  /* 知识问答：等待指示——金色短线（轨宽的 1/3）在 2px 轨道上往复扫过 */
+  @keyframes wiki-ask-sweep {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(300%);
+    }
+  }
+
+  .animate-wiki-ask-sweep {
+    animation: wiki-ask-sweep 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  /* 知识问答：回答流式输出时末尾的光标，跟在最后一个段落 / 列表项后面 */
+  .wiki-ask-streaming > p:last-child::after,
+  .wiki-ask-streaming > :is(ul, ol):last-child > li:last-child::after {
+    content: "";
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    margin-left: 2px;
+    vertical-align: -0.15em;
+    border-radius: 1px;
+    background: var(--color-primary);
+    animation: wiki-ask-caret 1s ease-in-out infinite;
+  }
+
+  @keyframes wiki-ask-caret {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.15;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .animate-wiki-ask-sweep,
+    .wiki-ask-streaming > p:last-child::after,
+    .wiki-ask-streaming > :is(ul, ol):last-child > li:last-child::after {
+      animation: none;
+    }
+  }
+
   /* 长列表行：视口外跳过渲染/布局，滚动更流畅（auto 保留已渲染行的真实尺寸） */
   .cv-row {
     content-visibility: auto;

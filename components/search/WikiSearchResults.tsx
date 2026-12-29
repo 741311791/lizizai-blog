@@ -32,7 +32,8 @@ export interface WikiSearchResultItem {
 
 // NEXT_PUBLIC_SYNC_URL 的既有约定是完整触发端点（含 /sync 路径，见 app/api/admin/sync/route.ts），
 // /wiki/search 只需要 worker origin：剥掉尾部 /sync，无该后缀时原样使用
-const SYNC_BASE = (process.env.NEXT_PUBLIC_SYNC_URL || 'https://sync.lizizai.xyz/sync').replace(/\/sync\/?$/, '');
+// （导出给 /wiki 问答视图复用同一个 worker origin，本文件的检索行为不变）
+export const SYNC_BASE = (process.env.NEXT_PUBLIC_SYNC_URL || 'https://sync.lizizai.xyz/sync').replace(/\/sync\/?$/, '');
 
 export function useWikiSearch(lang: string) {
   const [results, setResults] = useState<WikiSearchResultItem[]>([]);

@@ -6,8 +6,8 @@ import WikiSearchView from '@/components/search/WikiSearchView';
 export const revalidate = 3600; // ISR: 每小时重新验证（与文章列表页同频）
 
 /**
- * 知识检索页：搜索框 + 全站向量检索结果（文章 + Wiki 混排）。
- * 页面本身无内容列表——内容发现统一走向量检索（12-22 任务用户决策）。
+ * 知识检索页：AI 问答会话（基于全站文章 + Wiki 的 RAG，回答附引用来源；AI 不可用时回退纯检索）。
+ * 页面本身无内容列表——内容发现统一走向量检索（12-22 任务用户决策）；会话只存于浏览器内存。
  */
 export default async function WikiPage({
   params,
