@@ -108,3 +108,100 @@ R2 文章库（articles.json 全量语料）向量化 + 搜索统一混排。独
 
 ### Tests Required
 `wiki-vector.test.ts` 20 系列（259×12 = 3108 块线上同构回归锚）、23 系列（id 字节边界）、16 系列（embed/upsert 两阶段部分失败）；`article-vector.test.ts`（四态/剪枝/断路器/崩溃自愈）。
+
+## 10. `/wiki/ask` AI 问答端点契约（12-24 任务增补，2026-12-25 线上实测）
+
+### Scope / Trigger
+`workers/feishu-blog-sync` 的公开 POST 端点 `/wiki/ask`：RAG 问答（agent 调用 `site_search` 工具 → 流式回答 + 引用来源）。涉及第三方 LLM（OpenAI-compatible）、Workers AI binding、可选 secret、AI SDK（`ai@7`）UI message stream——属基础设施与跨层契约。完整的线上契约表（chunk 表、日志形态、偏差表）在任务工件 `.trellis/tasks/**/12-24-wiki-ai-assistant/design.md` 的 §4.1，本节只记**必须遵守的硬规则与教训**。
+
+### Signatures
+- `POST /wiki/ask?lang=zh|en`（公开，无需 SYNC_TOKEN；`lang` 缺省 zh）——请求体 `{ messages }`：AI SDK UI chat request（`useChat` 原生）或简单 `{ role, content }`；问题 = 最后一条 user 消息的文本，2–200 字符
+- 响应二态，客户端看 `Content-Type`：`text/event-stream`（AI SDK UI message stream，头 `x-vercel-ai-ui-message-stream: v1`）｜`application/json`（降级 `{ aiEnabled:false, results, total, code:'LLM_UNAVAILABLE' }` 或错误 `{ error, code }`）
+- `searchSite(env, query, lang, { maxChunks? }): Promise<SiteHit[]>`（`wiki-search.ts`）——`/wiki/search` 与 agent 工具共用的检索内核，返回已解析命中 + 原始块文本；`/wiki/search` 对外输出继续套自己的 snippet 清洗（逐字节不变）
+- `handleWikiAsk(request, env, options?)`（`wiki-ask.ts`）；provider 链与 failover 判定在 `llm-providers.ts`（`KEYED_PROVIDERS`、`openStreamAttempt`、`orderFromLastKnownGood`）；CORS 与令牌桶抽在 `src/lib/cors.ts`、`src/lib/token-bucket.ts`
+- env：`SILICONFLOW_API_KEY?`、`ZHIPU_API_KEY?`（都可缺；缺 Key 的 provider 直接跳过）；`AI` binding 作零 Key 兜底
+
+### Contracts
+- **provider 链**：① SiliconFlow `Qwen/Qwen3-8B`（**国内站** `https://api.siliconflow.cn/v1`，2026-12-26 起；与国际站 `.com` 的账号、Key 都不互通，域名必须跟 Key 走）→ ② 智谱 `glm-4.7-flash` → ②′ 智谱 `glm-4.5-flash`（id `zhipu-4.5-flash`，与 ② 同一把 `ZHIPU_API_KEY`，缺 Key 时两条一起跳过）（三家经 `@ai-sdk/openai-compatible`，带工具的 agent）→ ③ Workers AI `@cf/zai-org/glm-4.7-flash`（无工具：原始问题预检索 → 上下文进系统提示）→ 全失败降级纯检索 JSON。从 last-known-good（isolate 内存，记 provider **id** 而非下标）起尝试
+- **混合思维链模型默认开思维链，必须显式关**：SiliconFlow `enable_thinking:false`、智谱 `thinking:{type:'disabled'}`、Workers AI `chat_template_kwargs:{enable_thinking:false}`。两家外部 provider 的私有参数经 `transformRequestBody` 透传（`@ai-sdk/openai-compatible@3` 的 `providerOptions` 是封闭 zod schema，未知键被剥掉）。不关则 `max_tokens` 被思维链吃光：`finish_reason:length`、正文为空、首字 13s（实测）
+- **failover 只能在 Response 创建前判定**：每次尝试先等到「首个内容事件」（text / tool 类 part；reasoning 不算）才建 Response；此前出现 401/403/404/408/429/5xx、网络错误、首内容超时（20s 总时限，不续命）、流结束无内容、模型无视 `tool_choice` → `AbortController` 取消上游、换下一家。SDK 自带重试必须关（`maxRetries: 0`、`streamRetries: 0`），否则 429 会先原地退避
+- **提交后失败 → 作答步恢复**：Response 已发出后不能换 provider 重跑 agent；用本请求已检索到的上下文另起一条无工具作答流（有 Key 的候选最多占 2 个名额：其它有 Key 的 → 刚失败的那家一次；**Workers AI 恒为最后一个候选且必选**——它是实测最稳的一家，不能被候选上限截掉；总数上限 3 次），答案作为新的 text part 接在同一条流里，全部失败才发流级 `error`。提交后另有 45s 空闲看门狗
+- **每步 `tool_choice`**：第 1 步 `required`（不检索就不能作答；小模型会跳过工具直接作答）→ 中间 `auto` → 最后一步 `none`（ai@7 的 last step 不阻止普通工具，不拦会以空回答收尾）。agent 流第 1 步的 text 不下发（只可能是调工具前的过渡语或违规直答）。**最后一步 `none` 时 tools 仍留在请求里**（SDK 不会摘），模型会照着对话历史里的调用格式把 `<tool_call>site_search<arg_key>…</arg_value></tool_call>` 当正文写出来（线上抓到过，偶发）——所以最后一步的系统提示追加「检索阶段已经结束：已完成 N 次检索，直接作答」，同时由 `ToolCallLeakFilter` 对每个 text part 做流式过滤（标记跨增量也不漏；命中即整段作废 → 作答步恢复，日志 `reason=empty detail=tool-call markup emitted as text`）。每个 text part **开头 32 个字符暂扣**、`text-start` 等到有正文可发才下发：调工具前的过渡语（「我再查一下：」）跟标记一起丢弃，整段只有空白的 text part 不下发，断流时不足 32 字符的半截正文也不下发
+- **来源**：data part `data-wiki-sources`、固定 `id:'sources'`、每次发完整快照（客户端按 `(type,id)` 原地覆盖）；条目 `{ n, type, title, path, chunkHeading, url, category? }`；编号与模型看到的编号取自同一张来源表（按 `type:slug` 去重，上限 10）。**必须排在流的 `start` 之后**——客户端状态机（`readUIMessageStream`）在 `start` 前不初始化 message，早到的 data part 被静默丢弃（线上实测：兜底线曾把来源排在 `start` 前，最终消息里没有来源）
+- 检索到的块正文只经工具的 `toModelOutput` 给模型；浏览器拿到的 tool part `output` 只有 `{ query, hitCount }`（不随历史回传）
+- 护栏：per-IP 5 次/分钟（独立桶）+ 每 isolate 每日 300 次 + 问题 ≤200 字符 + 历史最近 ≤6 条且 ≤3000 字符 + 请求体 ≤32768 字符（`Content-Length` 声明 >131072 字节时不读 body 直接 413）+ `max_tokens 1024`
+- 日志前缀 `[wiki-ask]`：`stage=<agent|workers-ai|recover|degrade> provider=<id> <ok|fail|interrupted> reason=<http_<码>|timeout|empty|aborted|tool_choice|api_error> …`；不含上游原文与 Key（`tool=site_search query="…"` 一行会带模型改写后的查询，是唯一含用户问题片段的日志）
+- 依赖：`ai@^7.1.18`、`@ai-sdk/openai-compatible@^3.0.110`、`workers-ai-provider@^4.0.1`（旧名 `workers-ai` 已是空壳；官方替代 `agents` 包依赖极重，不引入）、`zod@^4`。包体 37 KiB → 约 1856 KiB（gzip 326 KiB）
+
+### Validation & Error Matrix
+
+| 条件 | 行为 |
+|------|------|
+| 请求体非 JSON / 非对象 / `messages` 缺失或为空 | 400 `INVALID_REQUEST` |
+| 无 user 消息 / 问题 <2 或 >200 字符 | 400 `QUESTION_INVALID` |
+| 请求体 >32768 字符（或 `Content-Length` 声明 >131072 字节） | 413 `PAYLOAD_TOO_LARGE` |
+| 非 `POST`/`OPTIONS` | 405 `METHOD_NOT_ALLOWED` |
+| 同 IP >5 次/分钟 | 429 `RATE_LIMITED` + `Retry-After: 60`（**真实流量下基本不生效**，见下） |
+| 每 isolate 当日 >300 次 | 429 `DAILY_CAP` + `Retry-After: <距下一 UTC 零点秒数>` |
+| 有 Key 的 provider 全失败 / 全缺，Workers AI 也失败，检索成功 | 200 降级 JSON（`LLM_UNAVAILABLE`） |
+| 以上情形且预检索也失败 | 503 `UNAVAILABLE`（不硬答：空上下文硬答只会得到误导性的「未找到」） |
+| 检索服务在工具内失败 | 工具回喂模型一句「检索服务暂时不可用」，不回喂正文；流继续 |
+| 恢复前的补检索失败 | 不恢复，客户端收到流级 `error` |
+| 硅基流动 429（`RPM limit exceeded`；免费和付费模型一样，见下方 Warning） | 首内容之前按 `http_429` 切下一家（预期行为；粘性让该 isolate 之后从智谱起试） |
+| 模型把工具调用标记当正文写出（`<tool_call>…`） | 标记不出站；该 text part 整段作废，按「正常收尾但无正文」走作答步恢复 |
+| 客户端断开（`request.signal`） | 立即停止：取消在途上游、不切换、不恢复 |
+
+> **Warning**: isolate 级限流在并发下无效——同 IP 并发 9 个请求全部 200（桶在 isolate 内存，并发请求被分发到不同 isolate）。真限流需 Cloudflare Rate Limiting rule、Workers Rate Limiting binding（需 Paid）或 Durable Object。
+> **Warning**: ai@7 每次模型调用都会执行 `AbortSignal.any`；2026-12-25 线上（`compatibility_date = "2024-01-01"`）实测可用。单请求 CPU 实测 35–298 ms，全部 `outcome=ok`——当前套餐的 CPU 上限不是 Free 的 10 ms。
+> **Warning**: 智谱 `glm-4.7-flash` 的 429 很常见（1305「访问量过大」与 1302「账户速率限制」都是切换信号）；2026-12-25 晚实测首调 429 约五成，靠兜底线接住——所以链里加了 `glm-4.5-flash`（当晚每次都通）。智谱模型有冷启动：首次内容可达 6–10s，同一 isolate 的后续请求 <1s；上游出字也可能整体变慢（实测一次 40s 才答完，期间无失败）。
+> **Warning**: 硅基流动分国内站（`api.siliconflow.cn`）与国际站（`api.siliconflow.com`），账号与 Key **不互通**——调错域名只会得到 `30014 Token is invalid` / 401，不要据此判断 Key 无效（2026-12-25 误判过一次，用户指出文档才纠正）。用户的 Key 2026-12-26 起是**国内站**的。国内站的错误体同样是顶层 `{ code, message }`：模型不存在 → 400 `20012`；`/v1/user/info` 余额接口已于 2026-08-14 下线（返回 20092），余额只能在控制台看。
+> **Warning**: 硅基流动按**来源 IP** 限 RPM（`429 {"data":null,"message":"RPM limit exceeded"}`），**免费和付费模型都一样**。根因不是「共享出口 IP 偶尔被占」：Worker 访问另一个 Cloudflare 后面的站点时，对方看到的来源 IP 是平台固定伪 IP `2a06:98c0:3600::103`（2026-12-27 远程开发会话实测 3/3 相同），硅基流动自己在 Cloudflare 后面（响应头 `server: cloudflare`）→ 全平台所有 Worker 共用一个限流桶，常年被打满。证据：账号静默 45 秒后，边缘与本机同时打同一模型，边缘 16 个请求只过 1 个、本机 16/16；付费的 `XingChenAGI/Xing4.1-Preview`、`Qwen/Qwen3-14B`、`Qwen/Qwen3.5-35B-A3B` 与免费的 `Qwen/Qwen3-8B` 表现一致。官方文档只写「按账号 + 模型限、对话模型 RPM 1000–10000」，没有按 IP 的说明。**所以换模型、加重试、换付费都无效**；链首的硅基流动在线上多数会在首内容之前以 `http_429` 切下一家（代价 0.2–1.0s）——这是预期行为，不要当成故障去修。要稳定用它只能让这一跳从 Cloudflare 之外发出（转发层；2026-12-27 经临时 Vercel 函数转发实测 Node / Edge 运行时 24/24 通过），或者不用它作链首（2026-12-27 起待用户决定）。本机测试通过不代表线上可用：涉及第三方限流的结论要从边缘网络测（`wrangler dev --remote` 起一个无绑定的临时探测 worker，测完关掉），并且要与本机直连做同时刻对照、排除自己并发流量的干扰。
+> **Warning**: 硅基流动**「调得通」不等于「免费」**：国内站价格页（需展开折叠区）85 个模型里只有 15 个免费，免费对话模型只有 `Qwen/Qwen3-8B`、`Qwen/Qwen3.5-4B`、`Qwen/Qwen2.5-7B-Instruct`、`THUDM/GLM-4-9B-0414`（另两个是推理模型）；`Qwen3.5-*`、`GLM-5.3-Flash`、`DeepSeek-V4-Flash`、`Qwen3-14B/32B` 等都是付费的。账号有余额时付费模型照样 200——评测 / 探测前先对照价格页，别悄悄扣余额。付费对话模型（2026-12-27 价格页，¥/M token，输入 / 输出）按每问约 1 万输入 + 1 千输出估算：`Pro/Qwen/Qwen2.5-7B-Instruct` 0.35 / 0.35、`XingChenAGI/Xing4.1-Preview` 0.30 / 1.20（缓存命中 0.015）都约 ¥0.004/问；`Qwen/Qwen3-14B` 0.50 / 2.00、`Qwen/Qwen3.5-35B-A3B` 0.40 / 3.20 约 ¥0.008/问。真实检索数据上 `Xing4.1-Preview` 质量最好（每问检索 2 次、带日期与 `[n]` 引用、站外 12/12 拒答），`Pro/Qwen2.5-7B-Instruct` 守不住幻觉防线（快速排序题照样给代码）——若日后从 Cloudflare 之外转发、需要选付费模型，用 `Xing4.1-Preview`。国际站余额不足时对话模型返回 402（`30001 account balance is insufficient`），另有 RPM / TPM 限流（429 `50601` / `50602`）；线上它以 `http_402` 快速失败并切下一家。
+> **Warning**: pnpm 11 默认 `minimumReleaseAge` = 1440 分钟；AI SDK 发布频繁，`pnpm add` 会提议往 `pnpm-workspace.yaml` 写 `minimumReleaseAgeExclude`（放宽供应链防护）。改用过门槛的版本，不要加放行清单。
+
+### Good/Base/Bad Cases
+
+- Good：问题 → 首步工具调用（`required`，无过渡语）→ `data-wiki-sources` → 带 `[n]` 引用的流式回答 → `finish`；线上两步 2–8 s
+- Base：第二步 429 → `stage=agent … interrupted reason=http_429 → recover` → 用已检索的上下文由下一家补答，客户端只看到完整回答
+- Bad（历史教训，勿重犯）：
+  1. 没关思维链 → 正文为空 / 首字十几秒
+  2. 来源 data part 排在 `start` 前 → 客户端丢来源
+  3. 提交后失败直接报错 → 用户看到半句 +「回答生成中断」（现走作答步恢复）
+  4. 不强制首步调工具 → 模型跳过检索直接作答（无据）
+  5. SDK 自带重试没关 → 429 时原地退避数秒才切换，抛的还是 `RetryError`
+  6. 把 reasoning part 当「已确认内容」→ 没关掉思维链的 provider 在第一条 reasoning 处被锁死
+  7. 最后一步禁用工具后不过滤正文 → 模型把 `<tool_call>…` 当回答写出来，流正常收尾，用户看到一串标记（指令只能降概率，过滤才是保证）
+  8. 幻觉防线只写一句「不相关就说明未找到」→ 免费小模型（Qwen3-8B）对「用 Python 写快速排序」3/3 用站外知识作答并给无关来源挂 `[1]`；必须写硬成「先逐条核对，不能回答就只答未找到，知道答案也不能答」（2026-12-26 真实检索数据实测；写硬后站外 12/12 拒答、站内 6/6 仍作答，智谱无副作用）
+  9. 把 Workers 出口上的 429 当成「免费模型额度小」→ 换付费模型白折腾：限流按来源 IP，付费免费一样；Worker 访问 Cloudflare 后面的站点共用伪 IP `2a06:98c0:3600::103`。先在边缘与本机做同时刻对照再下结论（2026-12-27）
+
+### Tests Required
+
+`src/__tests__/wiki-ask.test.ts`（`npx tsx` 直跑，405 断言）。**判定通过 = 退出码 0 且输出有「通过/失败」汇总行**——无框架时用例悬挂或 `main()` 抛异常会以退出码 0 结束，骨架里要有 `main().catch → 退出码 1` 与「确实跑完」核对。覆盖：provider 规范顺序与各自请求的 `model` / 主机、failover 顺序与粘性（含 402 / 429）、首内容超时、提交后恢复（顺序 / 上限 / Workers AI 必选 / 全失败 / 断开 / 补检索）、每步 `tool_choice`（含最后一步追加的指令与仍在请求里的 tools）、幻觉防线硬规则三处提示词都必须带（22e–22g）、硅基流动国内站主机与 400 `20012` 的切换（46a–46c3）、工具调用标记过滤（`ToolCallLeakFilter` 单测：跨增量 / 孤立闭合标记 / 暂扣窗口；集成：三步后泄漏 → 恢复补答、恢复流泄漏 → 下一位候选、过渡语与空白段不下发、断流半截正文）、思维链不判定不下发、历史裁剪、限流与日上限、降级与 503、两种请求形态；全程全局 fetch 哨兵（断言零真实网络调用，并结算「找不到 handler 的上游调用」）。**流结构必须用 ai@7 真实的 `readUIMessageStream` 重放验证**（`terminateOnError: true`）——`data-wiki-sources` 的顺序（晚于 `start`）只有在真实状态机上才测得出来。
+
+### Wrong vs Correct
+
+#### Wrong
+
+```ts
+// 1. 流一建立就把来源写出去（早于 start → 客户端状态机丢弃）
+execute({ writer }) { writer.write(sourcesChunk(sources)); pump(writer, attempt); }
+// 2. 把 reasoning 当作「这家可用」，之后正文为空也切不走
+const DECISIVE = new Set(['text-start', 'reasoning-start', 'tool-call']);
+// 3. 靠 SDK 重试扛 429（原地退避、抛 RetryError，切换被拖慢）
+streamText({ model, messages, tools }); // maxRetries 默认 2
+// 4. 用 providerOptions 传厂商私有参数（openai-compatible@3 会剥掉未知键）
+streamText({ …, providerOptions: { zhipu: { thinking: { type: 'disabled' } } } });
+```
+
+#### Correct
+
+```ts
+// 1. 来源在 start 之后、正文之前
+if (chunk.type === 'start') { writer.write(chunk); opts.afterStart?.(); }
+// 2. 只有 text / tool 类 part 才算已确认内容
+const DECISIVE_PART_TYPES = new Set(['text-start', 'text-delta', 'tool-input-start', 'tool-call', /* … */]);
+// 3. 关掉 SDK 重试，失败判定与切换全由自己负责
+streamText({ model, messages, tools, maxRetries: 0, streamRetries: 0, onError: () => undefined });
+// 4. 厂商私有参数经 transformRequestBody 透传进最终请求体
+createOpenAICompatible({ name, baseURL, apiKey, transformRequestBody: body => ({ ...body, thinking: { type: 'disabled' } }) });
+```

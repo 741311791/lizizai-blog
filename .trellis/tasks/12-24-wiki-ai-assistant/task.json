@@ -3,7 +3,7 @@
   "name": "wiki-ai-assistant",
   "title": "知识检索页升级 AI 问答助手（RAG）",
   "description": "知识检索页升级为 AI 问答：向量检索语料 + LLM 生成流式回答（带引用来源），SSE 流式、限流与成本防护",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,
