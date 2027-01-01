@@ -8,6 +8,7 @@
 - [x] 用户：注册硅基流动（实名）→ 建 API Key；确认智谱 glm-4.7-flash 可用 —— 2026-12-25 的 Key 是国际站账号的（余额不足、对话一律 402）；**2026-12-26 用户换成国内站 Key**，`~/.zshrc` 里变量名不变（`SILICONFLOWE_API_TOKEN`）
 - [x] 用户：两把 Key 交主会话（或写 ~/.zshrc：`SILICONFLOW_API_KEY` / `ZHIPU_API_KEY`）—— `~/.zshrc` 里实际变量名是 `SILICONFLOWE_API_TOKEN` / `ZHIPU_API_TOKEN`
 - [x] 主会话：`wrangler secret put SILICONFLOW_API_KEY` / `ZHIPU_API_KEY`
+- [x] （2027-01-01）链首换成 DeepSeek 官方：Key 在 `~/.zshrc` 的 `DEEPSEEK_API_KEY` → 主会话配 worker secret `DEEPSEEK_API_KEY`；`SILICONFLOW_API_KEY` 不再使用（见 Phase 1「链首切到 DeepSeek 官方」）
 - 兜底：全缺 Key 时端点降级纯检索模式，前端照常可用
 
 ## Phase 1 worker 问答端点（R1/R2/R3/R4/R6）
@@ -28,6 +29,7 @@
 - [x] 修复（2026-12-26，Phase 2 冒烟抓到的线上缺陷）：最后一步禁用工具后，模型把 `<tool_call>…</tool_call>` 当正文写出来、流正常收尾 —— ① 最后一步系统提示追加「检索已结束、直接作答」（`tool_choice: none` 时 tools 仍在请求里）+ 提示词写明检索预算；② `ToolCallLeakFilter` 流式过滤标记，命中即整段作废 → 作答步恢复；③ text part 开头 32 字符暂扣、`text-start` 等有正文才下发、纯空白段不下发。单测 361 → 397 断言；已部署 `4b2dd0e9`（回滚目标 `671cbd04`），线上 9 个请求全部干净、`/wiki/search` 仅 score ±0.0001 抖动；design §4.1.3 / §4.1.8 #31–32、spec §10 已同步
 - [x] 硅基流动换国内站（2026-12-26，用户指令）：`baseURL` → `https://api.siliconflow.cn/v1`；国内站实测 `enable_thinking:false` 与 `tool_choice` 的 required / none 均生效（流式同样）。**幻觉防线提示词写硬**：免费的 `Qwen/Qwen3-8B` 在真实检索数据上对站外提问 12 次有 4 次用站外知识作答（编程题 3/3），写硬后站外 12/12 拒答、站内 6/6 仍作答，智谱无副作用（design §4.1.8 #34）。单测 397 → 405；secret 已换成国内站 Key，已部署 `4c802963`（回滚目标 `4b2dd0e9`）。其它免费模型对照与线上 429 的结论见 #33 / #35
 - [x] 换付费模型调研（2026-12-27，用户指令「看下官方价格，哪个便宜用哪个」）—— **结论：换模型无效，线上未动**（当前仍是 `4c802963` + 免费 `Qwen/Qwen3-8B`）。官方价格页 68 个对话模型，最便宜的两个约 ¥0.004/问：`Pro/Qwen/Qwen2.5-7B-Instruct`（0.35 / 0.35）守不住幻觉防线（快速排序题照样给代码），出局；`XingChenAGI/Xing4.1-Preview`（0.30 / 1.20）质量最好（真实数据 11 问每问检索 2 次、带日期与 `[n]` 引用，站外 12/12 拒答）。但边缘对照实验（账号静默 45 秒后，边缘与本机同时打同一模型）显示付费模型与免费模型一样从 Workers 出口 429（边缘 1/16，本机 16/16）；根因是 Worker 访问 Cloudflare 后面的站点时共用平台伪 IP `2a06:98c0:3600::103`，硅基流动按来源 IP 限 RPM（design §4.1.8 #36、spec §10 Warning）。链首去向（Cloudflare 之外的转发层 / 智谱提到链首 / 维持现状）待用户决定；本次探测与评测花费估算不到 ¥0.1。转发层的前提已验证：临时 Vercel 探测项目（不存密钥，测完已删）经 Node / Edge 运行时调硅基流动 24/24 通过
+- [x] 链首切到 DeepSeek 官方（2027-01-01，用户指令「全帮我切换成 DeepSeek 的 API」）：`KEYED_PROVIDERS[0]` → `{ id: 'deepseek', baseURL: 'https://api.deepseek.com', model: 'deepseek-flash', apiKeyEnv: 'DEEPSEEK_API_KEY', extraBody: { thinking: { type: 'disabled' } } }`，硅基流动从链里移除；Env 类型与 `wrangler.toml` 注释同步；单测迁移到 DeepSeek。切换前的验证（主会话）：Key 可用、余额 ¥21.17；关思考 / `tool_choice` 的 required·none / 流式全过；从 Cloudflare 网络 12/12 通；真实检索数据 11 问全部合格，站外题 3 轮 12/12 守住（design §4.1.8 #37）。**已上线**：实现 + 检查两个子代理完成（单测 405 → 424，8 套件全绿，定向 strict tsc 0 错误，dry-run 通过，10 项变异测试全部被抓住）→ 真实配置复测合格 → secret `DEEPSEEK_API_KEY` 写入 → 部署版本 `0cd0cfa2` → 线上 6 个请求全部 `provider=deepseek ok`、无失败与切换（总耗时 1.7–5.5s、CPU 147–718ms），浏览器实测带引用的长回答 → 删除 `SILICONFLOW_API_KEY`（当前版本 `64de1615`；回滚目标 `4c802963`）
 
 ## Phase 2 前端会话 UI（R5，AC4）
 
@@ -39,7 +41,8 @@
 
 ## Phase 3 部署 + 真实验收 + 收尾
 
-- [ ] 提交 + push（Vercel）—— `wrangler deploy` 已做（当前版本 `4c802963`）；提交计划待用户一次性确认
+- [x] 提交（2026-12-29，用户确认提交计划）：`3e3d610` worker / `2922059` 前端 / `0f3937d` 文档与 spec，三个提交在 `main` 上（2027-01-01 已 push）；当时线上 worker 版本是 `4c802963`（同日稍后切到 DeepSeek，见 Phase 1「链首切到 DeepSeek 官方」；这一轮改动的提交计划另列）
+- [x] push（2027-01-01，用户指令「请帮我 push」）：`80c205a..0f3937d main -> main`；Vercel 生产部署 `ikd1atfd0` Ready（构建 3 分钟）。线上验证：`/wiki` 与 `/en/wiki` 是新的会话版式；浏览器里实测提问「addyosmani/agent-skills 提供了哪些内容？」约 18s 答完，带 6 条引用来源与 `[n]` 引用按钮。GitHub Actions 没有随 push 触发的流程
 - [x] 真实验收（AC 对账，2026-12-26 于版本 `4b2dd0e9`）：
   - [x] 事实问答：「11 月的日报提到过哪些融资？」→ [n] 引用 + 来源跳转 —— 修复前后各 9 个请求全部带引用、来源链接指向 `/{lang}/article/…`；浏览器里点引用能滚到来源并高亮
   - [x] 跨文档综合：「最近关于 AI Agent 的观点有哪些？」→ 两次检索后第三步直接作答（636 字，单正文段）
@@ -47,10 +50,10 @@
   - [x] 幻觉防线：「网站怎么部署到阿里云？」→ 明确「未在站内内容中找到」
   - [x] failover：硅基流动 402 → `glm-4.7-flash` 429 → `glm-4.5-flash` 接上（`wrangler tail` 可见）；两家智谱各 20s 超时 → Workers AI 兜底答上（浏览器实测 45s）；2026-12-26 换国内站后：硅基流动免费池 429（共享出口 IP 被占，约六成请求）→ 智谱接上，线上 5 个请求里 2 次自动切换、1 次硅基流动 1.9s 答出（2026-12-27 查明根因：Worker 访问 Cloudflare 后面的站点共用伪 IP `2a06:98c0:3600::103`，付费模型同样被限，见 Phase 1 末条）
   - [ ] 限流实测（连发 6 次 → 第 6 次友好提示）—— **不通过**：isolate 内存桶在多 isolate 下无效（同 IP 并发 9 个全部 200），错误态 UI 已另行验证；是否上边缘限流待用户决定
-- [x] 凭证审计：两把 Key 只在 worker secrets（`SILICONFLOW_API_KEY` / `ZHIPU_API_KEY`），改动文件里没有任何密钥值
-- [ ] 免费额度对账（三家）—— 只拿到间接数据：单请求 CPU 35–948ms；硅基流动余额不足（无用量）；智谱两个 flash 模型与 Workers AI 的后台用量页用现有最小权限 Token 查不到，需用户在各自控制台看
+- [x] 凭证审计：Key 只在 worker secrets（2027-01-01 起：`DEEPSEEK_API_KEY` / `ZHIPU_API_KEY`；此前的 `SILICONFLOW_API_KEY` 不再使用），改动文件里没有任何密钥值
+- [ ] 额度对账 —— DeepSeek（付费）：`GET https://api.deepseek.com/user/balance` 可读到余额（2027-01-01 ¥21.17），余额就是费用硬上限；智谱两个 flash 模型与 Workers AI 的后台用量页用现有最小权限 Token 查不到，需用户在各自控制台看；单请求 CPU 实测 35–948ms
 - [x] spec 增补（`.trellis/spec/workers/wiki-search-vectorize.md` §10：data-stream 协议 / failover / agent 循环 / 作答步恢复 / 工具调用标记过滤）
-- [ ] 提交计划请用户确认 → commit + push → 任务归档
+- [ ] 任务归档（/finish-work）—— 链首去向已于 2027-01-01 定为 DeepSeek 官方并上线；只剩真限流方案（Cloudflare Rate Limiting rule / Workers Rate Limiting binding / Durable Object）待用户决定。归档前先提交这一轮改动
 
 ## 验证命令
 

@@ -143,7 +143,7 @@ PROVIDERS = [
 ## 4.1 实现定稿：线上契约（Phase 1，2026-12-25）
 
 > 本节是 Phase 1 的**实现定稿**，Phase 2 前端以本节为准；与上文 §1–§4 冲突处以本节为准（逐条偏差见 4.1.8）。§1–§10 原文未改写。
-> 实现位置：`workers/feishu-blog-sync/src/wiki-ask.ts`（端点与编排）、`llm-providers.ts`（provider 链与 failover 判定）、`wiki-search.ts`（共享检索内核 `searchSite`）、`lib/cors.ts` / `lib/token-bucket.ts`。单测 `src/__tests__/wiki-ask.test.ts`（405 断言；判定通过 = 退出码 0 且日志有「通过/失败」汇总行）。
+> 实现位置：`workers/feishu-blog-sync/src/wiki-ask.ts`（端点与编排）、`llm-providers.ts`（provider 链与 failover 判定）、`wiki-search.ts`（共享检索内核 `searchSite`）、`lib/cors.ts` / `lib/token-bucket.ts`。单测 `src/__tests__/wiki-ask.test.ts`（424 断言；判定通过 = 退出码 0 且日志有「通过/失败」汇总行）。
 > 标注「未线上验证」的条目只有 mock 证据，Phase 3 需对账。
 > **2026-12-25 第二轮修订**（主会话用真实智谱 Key 实测后）：新增「作答步恢复」（4.1.3）、「首步强制调工具」与每步 `tool_choice` 策略（4.1.7）、「思维链不参与判定也不下发」（4.1.3 / 4.1.7）、`Content-Length` 预检（4.1.1 / 4.1.5）、日志形态（4.1.7）；偏差表增 19–23。
 > **2026-12-25 检查修订**（trellis-check，补 3 组测试、改 1 处行为）：检索本身失败时不再进入 Workers AI 兜底作答（4.1.5）；`tool-input-error` 不代表流中断（4.1.3 / 4.1.6）；日志表补全（4.1.7）；偏差表增 24–26（运行时依赖、未处理拒绝、每请求 CPU——**三项均已于 2026-12-25 线上验证通过，结论见 #24–26**）。
@@ -152,6 +152,8 @@ PROVIDERS = [
 > **2026-12-26 修订**（用户把硅基流动 Key 换成国内站的，要求实测）：SiliconFlow 回到**国内站** `api.siliconflow.cn`（4.1.7、偏差 #27）；幻觉防线的提示词写硬（4.1.3、偏差 #34）；免费模型在 Workers 出口上被按 IP 限 RPM（偏差 #35）。
 >
 > **2026-12-27 修订**（用户要求换硅基流动付费模型，按官方价格哪个便宜用哪个）：价格与真实数据评测完成，质量最好的是 `XingChenAGI/Xing4.1-Preview`；但实测付费模型在 Workers 出口上**同样**被限流，根因是 Worker 访问 Cloudflare 后面的站点时共用平台伪 IP `2a06:98c0:3600::103`——换模型不解决问题，线上暂不动，去向待用户决定（偏差 #36）。
+>
+> **2027-01-01 修订**（用户决定把 LLM 全部切到 DeepSeek 官方）：链首换成 `deepseek-flash`、硅基流动从链里移除（4.1.7、偏差 #37）。依据是 #35 / #36 的结论——硅基流动在 Workers 出口被按来源 IP 限流、换付费模型无效——而 DeepSeek 官方接口不在 Cloudflare 后面，从 Cloudflare 网络实测 12/12 通过；价格也不高于硅基流动上的同款。
 
 ### 4.1.1 请求
 
@@ -269,7 +271,7 @@ body 恒为 `{ "error": "<英文短句>", "code": "<稳定码>" }`（键顺序 `
 
 | 顺序 | provider | 模型 | 认证 | 关闭思维链（透传进 chat/completions 请求体） |
 |---|---|---|---|---|
-| ① | SiliconFlow **国内站** `https://api.siliconflow.cn/v1`（2026-12-26 起；此前一天临时用过国际站 `.com`） | `Qwen/Qwen3-8B`（国内站价格页标「免费」） | secret `SILICONFLOW_API_KEY`（2026-12-26 换成国内站账号的 Key） | `"enable_thinking": false`（国内站实测生效：`reasoning_content` 为空、`reasoning_tokens: 0`；不传则思维链开着，同一问题 1.9s → 16.6s） |
+| ① | DeepSeek 官方 `https://api.deepseek.com`（2027-01-01 起；OpenAI 兼容，接口不在 Cloudflare 后面） | `deepseek-flash`（底层 V4.1-Flash-1214，付费） | secret `DEEPSEEK_API_KEY` | `"thinking": { "type": "disabled" }`（官方文档：默认开思考、强度 high；2027-01-01 实测不传则 `reasoning_content` 非空、`reasoning_tokens: 105`，关掉后为 0） |
 | ② | 智谱 `https://open.bigmodel.cn/api/paas/v4` | `glm-4.7-flash` | secret `ZHIPU_API_KEY` | `"thinking": { "type": "disabled" }` |
 | ②′ | 智谱（**与 ② 同一地址**） | `glm-4.5-flash` | **与 ② 同一把 Key**（`ZHIPU_API_KEY`） | 同 ② |
 | ③ 兜底 | Workers AI（binding `AI`，无 Key） | `@cf/zai-org/glm-4.7-flash` | — | inputs `"chat_template_kwargs": { "enable_thinking": false }`（该模型官方 schema 无 `reasoning_effort`，不发） |
@@ -277,14 +279,14 @@ body 恒为 `{ "error": "<英文短句>", "code": "<稳定码>" }`（键顺序 `
 - 三个有 Key 的条目、两个地址、两把 Key。两个智谱条目在配置、日志、last-known-good 里是**两个独立的 provider id**（`zhipu`、`zhipu-4.5-flash`），只是共用地址与 Key；它们经 `@ai-sdk/openai-compatible` 的 `transformRequestBody` 透传厂商参数（`providerOptions` 是封闭 zod schema，未知键会被剥掉，走不通）。其余请求参数：`stream: true`、`max_tokens: 1024`、工具 `site_search({ query: string })`。
 - ①②②′ 是 agent（带工具）；③ 是**无工具**固定管线：用原始问题预检索 → 上下文进系统提示 → `streamText`。③ 不参与 last-known-good。
 - 缺 Key 的条目直接跳过（空白串也算缺）；两个智谱条目共用 `ZHIPU_API_KEY`，缺它时**一起**跳过；两把全缺 = 只走 ③ / 降级。
-- **链的规范顺序**：SiliconFlow → 智谱 `glm-4.7-flash` → 智谱 `glm-4.5-flash` → Workers AI 兜底；实际尝试顺序从 last-known-good 起（见下）。
-- **线上现状（2026-12-25 主会话实测）**——决定了上面三条配置：
-  - ① 用户的 Key 是硅基流动**国际站**账号的：`api.siliconflow.com/v1/models` → 200（79 个模型，含 `Qwen/Qwen3-8B`）；`api.siliconflow.cn/v1` → 401。两站账号与 Key 不互通，所以域名必须是 `.com`。该账号目前**余额不足**：所有对话模型返回 HTTP 402 `{ code: 30001, message: "Sorry, your account balance is insufficient" }`，偶见 429（`50601` RPM limit reached / `50602` TPM limit reached）。所以线上它现在会稳定地在首内容之前以 `http_402` 失败并切下一家——**这是预期行为，没有加任何特殊处理**（充值后自然恢复参与轮转）。
-  - ②′ `glm-4.7-flash` 首调 429 约五成，而 `glm-4.5-flash` 当晚每次都通 → 排在 4.7 之后，作同一把 Key 的第二道（用户明确同意新增）。
+- **链的规范顺序**：DeepSeek 官方 → 智谱 `glm-4.7-flash` → 智谱 `glm-4.5-flash` → Workers AI 兜底；实际尝试顺序从 last-known-good 起（见下）。
+- **线上现状——决定了上面几条配置**：
+  - ① 链首是 DeepSeek 官方（2027-01-01 用户决定，替换硅基流动）：硅基流动从 Workers 出口被按来源 IP 限流、付费模型同样（#35 / #36），而 DeepSeek 官方接口不在 Cloudflare 后面——2027-01-01 从 Cloudflare 网络连打 12 个请求全部 200，单次调用 0.5–0.8s；`tool_choice` 的 `required` / `none` / 流式均实测支持。`required` 下它会**一次并发 2 个检索调用**（工具并行执行，检索次数预算按软约束看待）。计费（官方价格页，¥/百万 token）：工作日 9–12、14–18 点全价（输入 ¥2 / 输出 ¥8 / 缓存命中 ¥0.04），其余时段含周末半价（¥1 / ¥4 / ¥0.02）；按每问约 1 万输入 + 1 千输出估，全价约 ¥0.028、半价约 ¥0.014。限流按账号并发（flash 2500），余额是天然上限（余额不足 → 首内容之前失败 → 切下一家）。
+  - ② `glm-4.7-flash` 首调 429 约五成，而 `glm-4.5-flash` 当晚每次都通 → 排在 4.7 之后，作同一把 Key 的第二道（用户明确同意新增）。
   - ③ Workers AI 是当晚兜底成功率最高的一家 → 作答步恢复里恒为最后一个候选且必选（见 4.1.3「顺序与上限」）。
-- **failover 判定**：每次尝试先等到「首个内容事件」（text / tool 类 part；**思维链 part 不算**）才创建 Response；在此之前出现 HTTP 401/402/403/404/408/429/5xx、网络错误、首内容超时（20s，自开始读流起的**总时限**，思维链 chunk 不续命）、流结束却无任何内容、或模型无视 `tool_choice` → `AbortController` 取消上游并换下一家。内容一旦开始流出不再换 provider 重跑 agent——提交之后的失败走 4.1.3「作答步恢复」。SDK 自带重试已关闭（`maxRetries: 0` / `streamRetries: 0`），否则 429 会先在原地退避重试。
+- **failover 判定**：每次尝试先等到「首个内容事件」（text / tool 类 part；**思维链 part 不算**）才创建 Response；在此之前出现 HTTP 400/401/402/403/404/408/429/5xx（DeepSeek 的典型形态：400 模型名错误、401 Key 无效、402 余额不足）、网络错误、首内容超时（20s，自开始读流起的**总时限**，思维链 chunk 不续命）、流结束却无任何内容、或模型无视 `tool_choice` → `AbortController` 取消上游并换下一家。内容一旦开始流出不再换 provider 重跑 agent——提交之后的失败走 4.1.3「作答步恢复」。SDK 自带重试已关闭（`maxRetries: 0` / `streamRetries: 0`），否则 429 会先在原地退避重试。
 - **last-known-good**：isolate 内存记上次成功的 **provider id**，下次从它开始、越界回绕。agent 阶段出首个内容即记；作答步恢复里有 Key 的 provider 出首个内容也记（Workers AI 不记）。
-- **步数上限 3**（`stopWhen: stepCountIs(3)` = 最多 3 次 LLM 调用）。每一步的 `tool_choice`（`prepareStep`）：第 1 步 **`required`**（provider 配置项 `forceFirstStepTool`，三个条目均开——不检索就不能作答；`required` / `none` 在 `glm-4.7-flash` 与 `glm-4.5-flash` 上实测支持（流式、关思维链、带工具）；SiliconFlow 国际站文档未记载、余额不足也无法实测，先保持 true，不接受就把该项改成 false）→ 中间步 `auto`（不强制；SDK 在调过工具之后的步骤默认发 `auto`）→ 最后一步 **`none`**（ai@7 的 last step 不阻止普通工具执行，不拦会以空回答收尾）。模型无视 `required` / `none` 时 SDK 判 `ToolChoiceViolationError`，按普通失败处理（提交前 → 换下一家；提交后 → 作答步恢复）。同一请求内相同查询只检索一次。
+- **步数上限 3**（`stopWhen: stepCountIs(3)` = 最多 3 次 LLM 调用）。每一步的 `tool_choice`（`prepareStep`）：第 1 步 **`required`**（provider 配置项 `forceFirstStepTool`，三个条目均开——不检索就不能作答；`required` / `none` 在 DeepSeek 官方 `deepseek-flash`、智谱 `glm-4.7-flash` 与 `glm-4.5-flash` 上均实测支持（流式、关思维链、带工具）；哪家不支持就把该项改成 false）→ 中间步 `auto`（不强制；SDK 在调过工具之后的步骤默认发 `auto`）→ 最后一步 **`none`**（ai@7 的 last step 不阻止普通工具执行，不拦会以空回答收尾）。模型无视 `required` / `none` 时 SDK 判 `ToolChoiceViolationError`，按普通失败处理（提交前 → 换下一家；提交后 → 作答步恢复）。同一请求内相同查询只检索一次。
 - 系统提示要点：只依据检索内容；引用用 `[n]` 且编号取自检索结果；检索不到明确说「未在站内内容中找到」，不编造；**直接调用工具、不要先输出过渡语**；语言跟随 `lang`。模型看到的检索结果是纯文本块：`[n] 标题｜类型｜位置：…｜链接：…\n正文(≤500 字)`。
 - 客户端断开（`request.signal`）→ 立即停止，不再切换、不做上游调用、不做恢复（内部返回 499，客户端收不到）。
 - **日志形态**（`[wiki-ask] …`，`wrangler tail` 可见；**不含上游原文、不含 Key**。除「检索日志」一行带查询文本外，只有阶段 / provider / 原因码 / 错误类名 / 耗时 / 条数）：
@@ -296,7 +298,7 @@ body 恒为 `{ "error": "<英文短句>", "code": "<稳定码>" }`（键顺序 `
   | `stage=agent provider=<id> interrupted reason=<r> detail=<d> (text=Nchars) → recover` | 提交后失败，转入恢复 |
   | `stage=workers-ai provider=workers-ai interrupted reason=<r> … (text=Nchars) → fail` | 兜底流提交后失败：这一层没有恢复，客户端收到 `error` |
   | `stage=recover reason=<触发原因> start attempts=<n> entries=<n> sources=<n>` | 恢复开始：候选数（恒 ≤ 3，且最后一个必是 Workers AI）/ 已检索到的上下文条数 / 来源数 |
-  | `stage=recover reason=<触发原因> attempt=<id> ok (Nms) → streaming` | 某个候选出了首内容（`<id>` 为 `siliconflow` / `zhipu` / `zhipu-4.5-flash` / `workers-ai`） |
+  | `stage=recover reason=<触发原因> attempt=<id> ok (Nms) → streaming` | 某个候选出了首内容（`<id>` 为 `deepseek` / `zhipu` / `zhipu-4.5-flash` / `workers-ai`） |
   | `stage=recover reason=<触发原因> attempt=<id> fail reason=<r> detail=<d> (Nms) → next` | 某个候选在首内容之前失败 |
   | `stage=recover reason=<触发原因> attempt=<id> fail reason=<r> detail=<d> (chars=N) → next` | 某个候选出了首内容之后没答完（中途出错 / 空闲超时 / 没有正文） |
   | `stage=recover reason=<触发原因> done attempt=<id> (chars=N, Nms)` | 恢复成功 |
@@ -309,7 +311,7 @@ body 恒为 `{ "error": "<英文短句>", "code": "<稳定码>" }`（键顺序 `
   | `tool=site_search query="<q>" hits=<n> sources=<n>` | 工具执行成功：`<q>` 是模型改写后的查询（压成单行、截断 120 字），`hits` = 进入上下文的条数，`sources` = 来源表总数。**这是唯一会带用户问题片段的日志**（模型原样透传时就是问题原文） |
   | `tool=site_search fail stage=<embed\|vector\|unknown>` | 工具执行失败：不回喂正文，只回喂模型一句「检索服务暂时不可用，请如实告知用户」 |
 
-  `reason` 取值：`http_<状态码>`（≥400；**当前线上 ① 会稳定返回 `http_402`**——账号余额不足，见上「线上现状」）、`tool_choice`（模型无视 `tool_choice`，含 `required` 下的空回答）、`timeout`、`empty`（流结束却无内容 / 无正文）、`aborted`（客户端断开）、`api_error`（网络错误、坏响应体，以及 **HTTP 200 之后流中途断开**——SDK 也把它包成 `APICallError`，但不记成 `http_200`）。
+  `reason` 取值：`http_<状态码>`（≥400；链首 DeepSeek 的典型形态：余额不足 `http_402`、Key 无效 `http_401`、模型名错误 `http_400`，见上「线上现状」）、`tool_choice`（模型无视 `tool_choice`，含 `required` 下的空回答）、`timeout`、`empty`（流结束却无内容 / 无正文）、`aborted`（客户端断开）、`api_error`（网络错误、坏响应体，以及 **HTTP 200 之后流中途断开**——SDK 也把它包成 `APICallError`，但不记成 `http_200`）。
 
 ### 4.1.8 相对 design §2–§4 的偏差与理由
 
@@ -343,7 +345,7 @@ body 恒为 `{ "error": "<英文短句>", "code": "<稳定码>" }`（键顺序 `
 | 26 | （未写）每请求 CPU 时间 | 本地估算（非线上）：AI SDK 流式管道约 50–300µs / SSE 事件，本模块自己每 chunk ≈ 1µs（空闲看门狗重武装）。workerd 不分片 64 / 256 / 512 / 1024 token ≈ 10 / 24 / 53 / 94 ms；Node 按 token 节奏 ≈ 36 / 99 / 190 / 310 ms（20 ms/token 节奏、1024 token ≈ 580 ms）。Cloudflare 文档：Free 10 ms CPU/请求、Paid 默认 30 s；本仓库 spec 记录过该账号实测触发过免费层资源限制 → 流式回答大概率超限（1102，流被截断） | **线上实测（2026-12-25，`wrangler tail` 的 `cpuTime`）**：11 个请求 CPU **35–298 ms**（agent 两步约 90–298 ms，Workers AI 兜底约 35–187 ms），全部 `outcome=ok`、`truncated=false`、含 300 个 `text-delta` 的长回答也完整收尾 → 当前套餐的 CPU 上限**不是** Free 的 10 ms（账号订阅信息用现有 Token 查不到，套餐名未直接确认；单请求成本按此估算约 0.1–0.3 CPU·s） |
 | 27 | §3 SiliconFlow `baseURL:'https://api.siliconflow.cn/v1'` | **仍是国内站 `https://api.siliconflow.cn/v1`**（2026-12-25 曾因 Key 归属临时改成国际站 `.com`，12-26 换回） | 两站账号与 Key 不互通，域名必须跟 Key 走：12-25 用户的 Key 是国际站的（`.com/v1/models` 200、`.cn` 401，但余额不足、对话模型一律 402）；12-26 用户换成国内站 Key（`.cn` 200，91 个模型含 `Qwen/Qwen3-8B`；`.com` 401）。模型仍 `Qwen/Qwen3-8B`、`enable_thinking: false`（两站均实测生效） |
 | 28 | （未写）SiliconFlow 余额不足 | 所有对话模型返回 HTTP 402 `{ code: 30001 }` → 归类 `http_402`，在首内容之前切下一家；**不做特殊处理** | 与 429/5xx 同属「首内容之前失败」，通用 failover 已经覆盖；加特判只会多一条要维护的分支。充值后自动恢复参与轮转（偶见 429：`50601` RPM / `50602` TPM） |
-| 29 | 链里智谱只有 `glm-4.7-flash` | 其后新增 `glm-4.5-flash`（id `zhipu-4.5-flash`，与 `zhipu` 共用 `ZHIPU_API_KEY` 与地址）；规范顺序 SiliconFlow → `glm-4.7-flash` → `glm-4.5-flash` → Workers AI | 2026-12-25 实测 `glm-4.7-flash` 首调 429 约五成，而 `glm-4.5-flash` 当晚每次都通；`tool_choice` 的 `required` / `none` 在两个模型上均实测支持。用户明确同意新增 |
+| 29 | 链里智谱只有 `glm-4.7-flash` | 其后新增 `glm-4.5-flash`（id `zhipu-4.5-flash`，与 `zhipu` 共用 `ZHIPU_API_KEY` 与地址）；规范顺序 SiliconFlow → `glm-4.7-flash` → `glm-4.5-flash` → Workers AI（2027-01-01 起链首换成 DeepSeek 官方，见 #37） | 2026-12-25 实测 `glm-4.7-flash` 首调 429 约五成，而 `glm-4.5-flash` 当晚每次都通；`tool_choice` 的 `required` / `none` 在两个模型上均实测支持。用户明确同意新增 |
 | 30 | 作答步恢复「其它家 → 刚失败的那家 → Workers AI，再按 3 次截断」 | 有 Key 的候选最多占 `RECOVERY_MAX_ATTEMPTS - 1` = 2 个名额；**Workers AI 恒为最后一个候选且必选**；总数上限（3）不变 | 有 Key 的条目变成三个后，旧规则会把 Workers AI 截掉——而它是当晚兜底成功率最高的一家。被挤掉的是刚失败的那家（它刚刚才失败过） |
 | 31 | （未写）模型把工具调用当正文写出来 | 最后一步的系统提示追加「检索已结束、直接作答」；`ToolCallLeakFilter` 流式过滤 `<tool_call>` / `<arg_key>` / `<arg_value>` 标记，命中即整段作废 → 作答步恢复（日志 `reason=empty detail=tool-call markup emitted as text`） | 2026-12-25 Phase 2 冒烟在线上抓到：最后一步（`tool_choice: none`）整段回答是一个 `<tool_call>…`，流正常收尾。只在提示词里制止不够——那是概率，标记漏到用户眼前是确定性损失，所以过滤是硬保证、指令是降低恢复率 |
 | 32 | （未写）text part 的下发时机 | 每个 text part 开头 32 个字符暂扣；`text-start` 等到有正文可发才下发；整段只有空白的 text part 不下发 | 过渡语（「我再查一下：」）跟着其后的标记一起丢弃，不给用户留半句没下文的话；2026-12-25 线上实测模型在调工具前会先吐一个只含换行的 text part。首字延迟至多 32 字符（约 1 秒），相对上游首内容的秒级延迟可忽略 |
@@ -351,4 +353,5 @@ body 恒为 `{ "error": "<英文短句>", "code": "<稳定码>" }`（键顺序 `
 | 34 | R3 幻觉防线只靠一句「不相关就说明未找到」 | 三处提示词写硬：agent 规则 3、无工具管线规则 2、最后一步指令——「先逐条核对检索结果是否真的能回答问题；不能就只答一句未找到，**即使你知道答案也绝不能作答**（点名通用编程题、常识、天气、菜谱）」 | 2026-12-26 线上真实检索数据实测：`Qwen/Qwen3-8B` 在 12 次站外提问里 4 次用站外知识作答（「用 Python 写快速排序」3/3 全中、「网站怎么部署到阿里云」1/3），还给无关来源挂 `[1]`；同一批题智谱 GLM 两个模型与 Workers AI 全部守住，说明是模型而不是提示词的系统性问题。写硬之后 `Qwen3-8B` 站外 12/12 拒答，站内 6 道（事实 / 综合 / 追问 / 仓库介绍 / 知识库 / 公司动态）仍全部作答带引用，没有过度拒答；智谱在写硬后的提示词下站内 3/3 作答、站外 2/2 拒答。单测 22e–22g 锁住三处提示词都必须带这条规则 |
 | 35 | §3 / §6「SiliconFlow 免费模型作链首、零成本」 | **保持链首不变**，靠既有的「首内容之前 failover」兜住：429 在 0.2–1.0s 内切下一家；last-known-good 粘性让吃过亏的 isolate 之后直接从智谱起试，不会每次都先挨一刀。要让硅基流动稳定可用只能换付费模型（待用户决定，本任务不动） | 2026-12-26 实测：硅基流动对免费模型按**来源 IP** 限 RPM（`429 {"message":"RPM limit exceeded"}`，所有免费模型共用一个池）。本机直连冷却后 8/8 通过；从 Cloudflare 出口 IP 发同样的请求，静默 5 分钟后的第一个仍 429，8 分钟内每 20 秒一个的 24 个请求只有 10 个通过（42%，中午时段），与模型、请求形态都无关——Workers 用的是共享出口 IP，额度被其它租户占着。线上 5 个请求硅基流动接了 3 次、2 次 429，都自动切到了智谱；成功那次 1.9s 出内容并正确拒答站外题 |
 | 36 | #35「要让硅基流动稳定可用只能换付费模型」 | **换付费模型不解决问题**：付费模型在 Workers 出口上同样被限。线上保持免费 `Qwen/Qwen3-8B` 在链首不动；去向待用户决定（Cloudflare 之外的转发层 / 智谱提到链首 / 维持现状） | 2026-12-27 用户要求换付费模型，实测结论：① 价格页 68 个对话模型，按每问约 1 万输入 + 1 千输出 token 估算，最便宜的是 `Pro/Qwen/Qwen2.5-7B-Instruct`（¥0.35 / ¥0.35，约 ¥0.004/问）与 `XingChenAGI/Xing4.1-Preview`（¥0.30 / ¥1.20，缓存命中 ¥0.015，约 ¥0.004/问）；② 7 个候选的功能探测全过（关思维链、`tool_choice` 的 `required` / `none`、流式）；③ 真实检索数据：`Pro/Qwen2.5-7B-Instruct` 对「用 Python 写快速排序」先说未找到、紧接着把代码写出来（幻觉防线没守住，与免费版同款），回答基本无引用 → 出局；`Xing4.1-Preview` 11 问每问主动检索 2 次、带日期 / 公司 / `[n]` 引用，站外 12/12 拒答 → 质量最好；④ 边缘限流对照：账号静默 45 秒后，边缘与本机同时打同一模型，边缘 16 个请求只过 1 个、本机 16/16——付费的 `Xing4.1-Preview`、`Qwen3-14B`、`Qwen3.5-35B-A3B` 与免费的 `Qwen3-8B` 一样 `429 RPM limit exceeded`（另有两轮各 12 个请求全 429）；⑤ 根因：Worker 访问另一个 Cloudflare 后面的站点时，对方看到的来源 IP 是平台固定伪 IP `2a06:98c0:3600::103`（远程开发会话实测 3/3），硅基流动自己在 Cloudflare 后面（响应头 `server: cloudflare`）且按来源 IP 限 RPM → 全平台所有 Worker 共用一个桶，重试与换模型都无效。官方文档只写「按账号 + 模型限、对话模型 RPM 1000–10000」，没有按 IP 的说明。⑥ 可行解验证：临时建一个只做固定上游转发的 Vercel 探测项目（不存密钥，测完即删），经它调硅基流动 **24/24 通过**（Node 与 Edge 运行时各 12/12，付费 `Xing4.1-Preview` 与免费 `Qwen3-8B` 都过；出口是 AWS 的 IP），同一时段 Cloudflare 出口是 1/16——「把这一跳放到 Cloudflare 之外」确实能绕开 |
+| 37 | #36「链首去向待用户决定」 | **链首换成 DeepSeek 官方 `deepseek-flash`，硅基流动从链里移除**；规范顺序 DeepSeek → 智谱 `glm-4.7-flash` → 智谱 `glm-4.5-flash` → Workers AI，兜底与降级不变 | 2027-01-01 用户决定（先比了价：同一个模型 V4.1-Flash-1214，硅基流动每天 18 小时全价，DeepSeek 官方只在**工作日 9–12、14–18 点**全价、其余时段含周末半价——官方任何时刻都不更贵，工作日早晚与周末是一半）。选官方而非经转发用硅基流动的理由：① 官方接口不在 Cloudflare 后面（`server: openresty`），从 Cloudflare 网络（同一个出口伪 IP）连打 12 个请求全部 200；② 快：单次调用 0.5–0.8s，真实检索数据 11 问 1.8–8.4s 完成；③ 质量：7 道站内题（事实 / 综合 / 两问追问 / 仓库介绍 / 知识库 / 公司动态）全部作答，带日期与 `[n]` 引用，检索结果里没有的明细如实说明而不是编；4 道站外题 3 轮共 12 次全部以「未在站内内容中找到相关内容」作答（其中 2 次在后面多解释了一句站内只有什么，没有用站外知识作答）；④ 默认开思考（强度 high），`thinking.type=disabled` 关闭（`reasoning_tokens` 105 → 0）；`tool_choice` 的 required / none / 流式均生效，`required` 下一次并发 2 个检索调用（工具并行执行）。报错是 OpenAI 形态：模型名错误 → 400 `invalid_request_error`，Key 无效 → 401 `authentication_error`，都归通用 failover。费用护栏：按 IP 与每日上限仍是 isolate 内存级，并发下不生效，**余额是天然上限**（2027-01-01 余额 ¥21.17；按每问约 6 千输入 + 5 百输出估，全价约 ¥0.016、半价约 ¥0.008）。worker secret `SILICONFLOW_API_KEY` 自此不再使用。**上线（2027-01-01）**：版本 `0cd0cfa2`，线上 6 个请求全部 `provider=deepseek ok`、无失败与切换，总耗时 1.7–5.5s、CPU 147–718ms；浏览器里实测两路并发检索 → 10 条来源 → 带引用的长回答。随后删除 `SILICONFLOW_API_KEY`，当前版本 `64de1615`。单测 410 → 424（检查子代理补并发工具调用的 46n–46q、恢复流真实 429 路径的 56c）；10 项变异测试全部被抓住。两点修正：两路并发检索命中不同文档时会发**两张**来源快照（后一张是并集，符合 4.1.4），给模型的上下文可达 10 条来源（约 5000 字，高于 §5 的约 3000 字），每问输入 token 略高于上面的估算 |
 

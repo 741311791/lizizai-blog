@@ -10,15 +10,16 @@
 |---|---|
 | 功能形态 | 知识检索页变成 **AI 问答助手（轻量 agent）**：会话 + 上下文 + 工具调用 + 检索回答（2026-12-25 范围升级） |
 | 单独建任务规划（含技术栈） | 是（本任务） |
-| LLM 提供方 | **提供商故障转移链**（用户反馈 glm-4-flash 经常失败 → 结构性解法）：① SiliconFlow Qwen3-8B（免费，需实名+Key）→ ② 智谱 glm-4.7-flash（免费，升级模型 id）→ ③ Workers AI llama（AI binding 零依赖兜底）→ 全链失败降级纯检索模式。调研依据见 `research-free-llm-platforms.md`（2026-12-25 按推荐推进） |
+| LLM 提供方 | **提供商故障转移链**（用户反馈 glm-4-flash 经常失败 → 结构性解法）：① **DeepSeek 官方 `deepseek-flash`（付费；2027-01-01 用户决定替换硅基流动）** → ② 智谱 `glm-4.7-flash`（免费）→ ②′ 智谱 `glm-4.5-flash`（免费）→ ③ Workers AI（AI binding 零依赖兜底）→ 全链失败降级纯检索模式。**修订记录**：原链首是硅基流动 `Qwen/Qwen3-8B`（免费），2026-12-27 实测它从 Workers 出口被按来源 IP 限流（付费模型同样被限，换模型无效），故移除；DeepSeek 官方接口不在 Cloudflare 后面、按账号并发限流，Worker 可直连。调研依据见 `research-free-llm-platforms.md`（2026-12-25） |
 | 对话形态 | **多轮会话进入首版**：客户端持有 messages[]（不落服务端），每次请求携带；服务端按 token 预算裁剪。**不存储对话历史**（刷新即新会话） |
 
 ## 用户前置准备（Phase 0，一次性）
 
-1. 注册硅基流动（需实名认证）→ 创建 API Key
+1. ~~注册硅基流动（需实名认证）→ 创建 API Key~~（2026-12-25 的前置；2027-01-01 起硅基流动移出链，由第 5 条取代）
 2. 智谱控制台确认 glm-4.7-flash 可用（用已有账号）
-3. 两把 Key 交主会话（或写入 `~/.zshrc`）→ 主会话配 `SILICONFLOW_API_KEY` / `ZHIPU_API_KEY` secret
+3. 两把 Key 交主会话（或写入 `~/.zshrc`）→ 主会话配 `SILICONFLOW_API_KEY` / `ZHIPU_API_KEY` secret（`SILICONFLOW_API_KEY` 已于 2027-01-01 停用并从 worker 删除）
 4. 兜底：全部 Key 未到位期间端点降级纯检索模式（页面可用性不依赖）
+5. （2027-01-01 新增）DeepSeek 官方账号的 Key 写入 `~/.zshrc`（`DEEPSEEK_API_KEY`）→ 主会话配 worker secret `DEEPSEEK_API_KEY`；硅基流动从链里移除
 
 ## 已确认事实（仓库/环境证据）
 
@@ -38,7 +39,7 @@
 ## Requirements
 
 - **R1 问答端点**：worker 新增 `POST /wiki/ask`（SSE 流式）——接收 `{question, history[]}`（history 由客户端携带，服务端零存储）→ 按预算裁剪历史 → **轻量 agent 循环**：LLM 可调用 `site_search(query)` 工具（复用向量检索；循环 ≤2 轮）→ 流式输出回答 + 引用来源列表（type/title/url/chunkHeading）
-- **R2 提供商故障转移链**：SiliconFlow Qwen3-8B → 智谱 glm-4.7-flash → Workers AI llama → 全链失败降级纯检索模式（`aiEnabled:false`）；失败自动切换并记住 last-known-good（isolate 内存）
+- **R2 提供商故障转移链**：DeepSeek 官方 `deepseek-flash` → 智谱 `glm-4.7-flash` → 智谱 `glm-4.5-flash` → Workers AI → 全链失败降级纯检索模式（`aiEnabled:false`）；失败自动切换并记住 last-known-good（isolate 内存）
 - **R3 提示词**：系统提示约束「仅依据检索内容回答，引用标注 [n]，检索不到明确说明」——防幻觉
 - **R4 成本与滥用防护**：限流 5 次/分钟/IP + 单问题 ≤200 字符 + 历史裁剪预算 + LLM max_tokens + 每日全局软上限
 - **R5 前端会话 UI**：知识检索页改造为对话式——消息列表（用户/AI 气泡）、流式渲染、「正在检索：{改写后的查询}」工具调用过程可见、引用来源卡片（[n] 对应、点击跳原文）、新会话按钮；降级时回退纯检索模式
