@@ -10,7 +10,7 @@
  *   CORS/方法 → 解析请求体 → 问题校验 → 限流（5 次/分钟/IP，独立桶）→ 每日软上限（300/isolate）
  *   → 历史裁剪（最近 ≤6 条且 ≤3000 字）→ 模型消息
  *   → 阶段①②：有 Key 的 provider 按 last-known-good 起逐个尝试（agent：streamText + site_search 工具，≤3 步；
- *      第一步强制调工具，最后一步禁用工具）。规范顺序 SiliconFlow（国内站）→ 智谱 glm-4.7-flash → 智谱 glm-4.5-flash
+ *      第一步强制调工具，最后一步禁用工具）。规范顺序 DeepSeek 官方 deepseek-flash → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash
  *      （两个智谱条目共用一把 Key；配置见 llm-providers.ts 的 KEYED_PROVIDERS）
  *   → 阶段③：Workers AI 兜底（无工具：用原始问题预检索 → 上下文进提示词 → streamText；预检索失败则不做兜底作答 → 503）
  *   → 全部失败：200 JSON { aiEnabled:false, results, total }（与 /wiki/search 同形的纯检索降级）
@@ -75,7 +75,7 @@ import {
 
 export interface WikiAskEnv extends WikiSearchEnv {
   /** 两把 Key 都是可选的：任何一把到位即可用；全缺 = 只走 Workers AI / 纯检索降级（部署不阻塞） */
-  SILICONFLOW_API_KEY?: string;
+  DEEPSEEK_API_KEY?: string;
   ZHIPU_API_KEY?: string;
 }
 
@@ -85,7 +85,11 @@ export interface WikiAskEnv extends WikiSearchEnv {
 const ASK_RATE_LIMIT = 5;
 const RATE_WINDOW_MS = 60_000;
 
-/** 每日全局软上限（次/天/isolate）：三家免费额度叠加下的安全阀 */
+/**
+ * 每日软上限（次/天/isolate）。isolate 内存计数，多 isolate 下各算各的、按 IP 限流同理——挡不住真实流量的用量，
+ * 只是费用护栏之一（design §4.1.5）。链首 DeepSeek 官方是**付费**的：真正的硬上限是账户余额（不足 → 402 →
+ * 在首内容之前切到免费的智谱 / Workers AI，见 llm-providers.ts）；智谱与 Workers AI 走各自的免费额度。
+ */
 const DAILY_CAP = 300;
 
 const MIN_QUESTION_LEN = 2;
@@ -628,7 +632,7 @@ interface KeyedModel {
 }
 
 /**
- * 有 Key 的 provider → 模型列表（规范顺序 SiliconFlow → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash；缺 Key 的条目直接跳过）。
+ * 有 Key 的 provider → 模型列表（规范顺序 DeepSeek 官方 → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash；缺 Key 的条目直接跳过）。
  * 逐条目取 Key：两个智谱条目读的是同一个 secret，缺它时两个一起被跳过。
  */
 function buildKeyedModels(env: WikiAskEnv, options: WikiAskOptions): KeyedModel[] {

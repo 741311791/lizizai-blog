@@ -40,5 +40,5 @@ R2_PUBLIC_URL = "https://cdn.lizizai.xyz"
 # Secrets (通过 wrangler secret put 设置):
 # FEISHU_APP_SECRET
 # SYNC_TOKEN
-# SILICONFLOW_API_KEY   （/wiki/ask LLM 链①硅基流动；可选，缺省自动跳过该家）
+# DEEPSEEK_API_KEY     （/wiki/ask LLM 链①DeepSeek 官方；可选，缺省自动跳过该家）
 # ZHIPU_API_KEY         （/wiki/ask LLM 链②智谱；可选，缺省自动跳过该家）

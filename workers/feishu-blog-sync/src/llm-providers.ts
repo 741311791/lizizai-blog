@@ -1,15 +1,16 @@
 /**
  * LLM 提供商链 + 流式 failover 薄包装（worker 侧；/wiki/ask 专用）
  *
- * 链路（design §3，2026-12-25 按实测修订）：
- *   ① SiliconFlow Qwen/Qwen3-8B（国内站，需 Key）
+ * 链路（design §3 / §4.1.7，2027-01-01 按实测修订）：
+ *   ① DeepSeek 官方 deepseek-flash（需 Key）
  *   → ② 智谱 glm-4.7-flash（需 Key）→ ②′ 智谱 glm-4.5-flash（与 ② 同一把 Key）
  *   → ③ Workers AI 兜底（无 Key）
  *   —— 有 Key 的几个条目走 agent（带 site_search 工具）；③ 是无工具的「先检索后回答」固定管线；
  *   全部失败 → 调用方降级纯检索 JSON。
  *
  * failover 的判定发生在「首个内容事件之前」（ai@7 的 fullStream 上 text / tool 类 part 之前）：
- *   - HTTP 401/403/404/408/429/5xx、网络错误、响应体解析失败 → 在首个内容前以 error part 出现；
+ *   - HTTP 4xx/5xx（400 模型名错误、401 Key 无效、402 余额不足、403/404/408、429、5xx…一律按状态码归类）、网络错误、
+ *     响应体解析失败 → 在首个内容前以 error part 出现；
  *   - 首内容超时（FIRST_EVENT_TIMEOUT_MS，自开始读流起算的总时限）→ 主动 abort 上游；
  *   - 流结束却没有任何内容（如思维链吃光 max_tokens 导致正文为空）→ 视为失败。
  * 思维链 part（reasoning-*）不算内容：既不下发给浏览器，也不参与「这家是否可用」的判定——
@@ -88,32 +89,28 @@ export interface KeyedProviderConfig {
   /**
    * 第一步强制调用工具（请求体 tool_choice=required）：模型不先检索就不能作答，从根上堵住
    * 「不检索直接编」的无依据回答，也顺带压掉「我来帮您检索…」这类调工具前的过渡语。
-   * 厂商是否支持该取值需逐家实测（智谱两个模型、SiliconFlow 国内站均已实测支持），
+   * 厂商是否支持该取值需逐家实测（DeepSeek 官方 deepseek-flash、智谱两个模型均已实测支持），
    * 所以按 provider 配置：不支持的那家改 false 即可退回「不强制」。
    */
   forceFirstStepTool: boolean;
 }
 
 /**
- * 链的规范顺序（SiliconFlow → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash）。数组形态便于日后增减；
+ * 链的规范顺序（DeepSeek 官方 → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash）。数组形态便于日后增减；
  * 实际尝试顺序从 last-known-good 起（见 orderFromLastKnownGood）。
  * 缺 Key 的条目由调用方逐个过滤——两个智谱条目共用 ZHIPU_API_KEY，缺它时两个都跳过。
  */
 export const KEYED_PROVIDERS: readonly KeyedProviderConfig[] = [
   {
-    id: 'siliconflow',
-    // 硅基流动**国内站**（.cn，文档 api-docs.siliconflow.cn）。两个站点的账号与 Key 不互通，换站必须同时换这个域名：
-    // 2026-12-25 用户的 Key 是国际站的（.com/v1/models → 200，.cn → 401，但余额不足、对话模型一律 402）；
-    // 2026-12-26 用户换成国内站 Key（.cn/v1/models → 200，91 个模型含 Qwen/Qwen3-8B；.com → 401）。
-    baseURL: 'https://api.siliconflow.cn/v1',
-    model: 'Qwen/Qwen3-8B',
-    apiKeyEnv: 'SILICONFLOW_API_KEY',
-    // Qwen3 混合思维链：enable_thinking=false 关闭（国内站 2026-12-26 实测生效：reasoning_content 为空、
-    // reasoning_tokens = 0、1.9s 返回；不传则思维链开着，同一问题 16.6s）
-    extraBody: { enable_thinking: false },
-    // 国内站 2026-12-26 实测：流式 + 关思维链 + 带工具下 required / none 均生效（required → 2.3s 出结构化工具调用、
-    // 无过渡语；none → 直接作答，4 次均未把工具调用写成正文）。模型不存在返回 400 { code: 20012 }，
-    // 属首内容之前失败，通用 failover 覆盖。账号余额读不到（/v1/user/info 已下线），但对话接口正常。
+    id: 'deepseek',
+    // DeepSeek 官方（OpenAI 兼容，https://api.deepseek.com，文档 api-docs.deepseek.com）。接口不在 Cloudflare 后面，
+    // 不像硅基流动那样对 Workers 的来源 IP 限流（2027-01-01 从 Cloudflare 网络实测 12/12 通过）。
+    baseURL: 'https://api.deepseek.com',
+    model: 'deepseek-flash',
+    apiKeyEnv: 'DEEPSEEK_API_KEY',
+    // deepseek-flash 默认开思考（强度 high）：thinking.type=disabled 关闭（2027-01-01 实测 reasoning_tokens 105 → 0）
+    extraBody: { thinking: { type: 'disabled' } },
+    // 2027-01-01 实测：流式 + 关思考 + 带工具下 required / none 均生效；required 下会一次并发 2 个检索调用
     forceFirstStepTool: true,
   },
   {
@@ -178,7 +175,8 @@ let lastGoodProviderId: string | null = null;
 
 /**
  * 从上次成功的 provider 开始排尝试顺序（越界回绕：记不住 / 已不在链里 → 从头开始）。
- * 记的是 provider id 而不是下标——下标会随「哪几把 Key 配置了」漂移（只配智谱时 0 是智谱，两把都配时 0 是硅基流动）。
+ * 记的是 provider id 而不是下标——下标会随「哪几把 Key 配置了」漂移（只配智谱时 0 是智谱，两把都配时 0 是 DeepSeek）。
+ * 已不在链里的 id（如 2027-01-01 整体移除的硅基流动，旧 isolate 内存里可能还记着）同样按「记不住」处理：从头开始。
  */
 export function orderFromLastKnownGood<T extends { id: string }>(providers: readonly T[]): T[] {
   const start = lastGoodProviderId == null ? -1 : providers.findIndex(p => p.id === lastGoodProviderId);

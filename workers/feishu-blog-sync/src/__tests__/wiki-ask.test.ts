@@ -3,15 +3,16 @@
  *
  * 覆盖：请求校验（问题缺失/过短/过长/坏 JSON/超大/方法/Content-Length 预检）、两种请求形态、history 裁剪、
  * 限流（5/min，独立桶）与日上限、failover（429/5xx/402/网络错误/鉴权错误/违规/首 token 超时 → 切换；粘性与回绕；
- * 思维链不算内容）、provider 链（SiliconFlow 国内站 → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash，后两家共用一把 Key；
+ * 思维链不算内容）、provider 链（DeepSeek 官方 deepseek-flash → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash，后两家共用一把 Key；
  * 缺 Key 时两个智谱条目一起跳过）、关闭思维链参数、agent 循环（tool_call → 检索 → 回答）与步数上限、
+ * 首步一次并发两个工具调用（两路命中不同文档 / 同一查询去重 / arguments 跨增量 / 一路检索失败，46n–46q）、
  * 每一步的 tool_choice（首步 required / 中间 auto / 末步 none）、第 1 步的 text 不下发、
  * 来源 data part 与模型可见编号一致/去重、作答步恢复（提交后 429 / 卡死 / 空回答 / 违规 → 无工具作答；
  * 有 Key 的候选最多占上限 - 1 个、Workers AI 恒为最后一个候选且必选；全部失败才报错；断开不恢复；
  * 恢复后的流能被真实客户端状态机消费）、全链失败降级、Workers AI 无工具管线、客户端断开、CORS。
  *
  * failover 相关用例经 mock fetch 打到**真实的** @ai-sdk/openai-compatible 代码——
- * 线上只能实测到真实 Key 的那几家（且 SiliconFlow 账号余额不足时只测得到 402），其余路径靠这里覆盖。
+ * 线上只能实测到真实 Key 的那几家（且只覆盖当时恰好出现的失败形态），其余路径靠这里覆盖。
  * 确定性、不联网、不使用真实 Key（Key 一律是测试字面量）。
  *
  * 没有「首步强制调工具」时，mock 可以一上来就吐正文；现在 agent 的第 1 步必须先调工具，
@@ -44,7 +45,7 @@ import {
   type WikiAskEnv,
   type WikiAskOptions,
 } from '../wiki-ask';
-import { KEYED_PROVIDERS, getLastGoodProviderIdForTests } from '../llm-providers';
+import { KEYED_PROVIDERS, getLastGoodProviderIdForTests, markProviderGood } from '../llm-providers';
 import { readUIMessageStream } from 'ai';
 import { handleWikiSearch, type SiteHit } from '../wiki-search';
 
@@ -107,7 +108,13 @@ const BASE_R2 = {
 const MATCH_A = articleMatch('post-a', 'ai-daily', 0.9);
 const MATCH_B = wikiMatch('doc-b', 0.8);
 const MATCH_C = articleMatch('post-c', 'notes', 0.7);
+/** 第四篇：并发工具调用用例给第二路查询一组**不同**的命中（46n），需要连同 BASE_R2_D 一起用 */
+const MATCH_D = articleMatch('post-d', 'notes', 0.6);
 const DEFAULT_MATCHES = [MATCH_A, MATCH_B, MATCH_C];
+const BASE_R2_D = {
+  ...BASE_R2,
+  'blog-data/articles/notes/post-d/chunks.json': chunksJson('「笔记」\nD0-文章丁的正文内容，讲部署。'),
+};
 
 /** Workers AI binding 假对象：embedding 输入 → 向量；stream:true → chat 给的结果（不给 → 非流式空响应） */
 function mockAIBinding(chat?: (inputs: Record<string, unknown>) => ReadableStream | Record<string, unknown>) {
@@ -144,21 +151,65 @@ function mockVectorize(ai: ReturnType<typeof mockAIBinding>, matches: Record<str
   return { binding, getTopK: () => capturedTopK };
 }
 
+/**
+ * 并发安全的检索 mock（并发工具调用用例专用）：embedding 给每个查询一个可区分的向量，Vectorize 按向量
+ * 反查查询再分流。mockVectorize 的 MatchesByQuery 读的是「最近一次 embed 的查询」——两个工具调用并发检索时，
+ * 第一路的 Vectorize 查询会读到第二路的查询而串台，所以并发用例不能用那一份。failEmbed：指定查询的 embed 抛错。
+ */
+function mockRetrieval(
+  matchesFor: (query: string) => Record<string, unknown>[],
+  opts: { failEmbed?: (query: string) => boolean } = {}
+) {
+  const embedQueries: string[] = [];
+  const queryByVec = new Map<number, string>();
+  let vectorizeRuns = 0;
+  const AI = {
+    run: async (_model: string, inputs: Record<string, unknown>) => {
+      if ((inputs as { stream?: unknown }).stream === true) return { choices: [] };
+      const vectors: number[][] = [];
+      for (const text of (inputs as { text: string[] }).text) {
+        if (opts.failEmbed?.(text)) throw new Error('TEST: embed boom');
+        const key = embedQueries.length;
+        embedQueries.push(text);
+        queryByVec.set(key, text);
+        vectors.push([0.1, 0.2, key]);
+      }
+      return { data: vectors };
+    },
+  };
+  const VECTORIZE = {
+    query: async (vector: number[]) => {
+      vectorizeRuns++;
+      return { matches: matchesFor(queryByVec.get(vector[2]) ?? '') };
+    },
+  } as any;
+  return { AI, VECTORIZE, embedQueries, get vectorizeRuns() { return vectorizeRuns; } };
+}
+
 function makeEnv(
   ai: ReturnType<typeof mockAIBinding>,
   vectorize: unknown,
-  keys: { SILICONFLOW_API_KEY?: string; ZHIPU_API_KEY?: string } = {},
+  keys: { DEEPSEEK_API_KEY?: string; ZHIPU_API_KEY?: string } = {},
   r2 = mockR2(BASE_R2)
 ): WikiAskEnv {
   return { R2: r2.r2, AI: ai.binding, VECTORIZE: vectorize, R2_BASE_PATH: 'blog-data', ...keys, _r2: r2 } as unknown as WikiAskEnv;
 }
 
+/** 用 mockRetrieval（并发安全版）组 env；Workers AI 的 chat 不给 → 非流式空响应（与 mockAIBinding() 相同） */
+function makeEnvFrom(
+  retrieval: ReturnType<typeof mockRetrieval>,
+  keys: { DEEPSEEK_API_KEY?: string; ZHIPU_API_KEY?: string },
+  r2 = mockR2(BASE_R2)
+): WikiAskEnv {
+  return { R2: r2.r2, AI: retrieval.AI, VECTORIZE: retrieval.VECTORIZE, R2_BASE_PATH: 'blog-data', ...keys } as unknown as WikiAskEnv;
+}
+
 /** 两把 Key = 三个有 Key 的条目（智谱的 glm-4.7-flash 与 glm-4.5-flash 共用 ZHIPU_API_KEY） */
-const BOTH_KEYS = { SILICONFLOW_API_KEY: 'test-siliconflow-key', ZHIPU_API_KEY: 'test-zhipu-key' };
+const BOTH_KEYS = { DEEPSEEK_API_KEY: 'test-deepseek-key', ZHIPU_API_KEY: 'test-zhipu-key' };
 /** 只有一把智谱 Key = 两个条目（zhipu、zhipu-4.5-flash） */
 const ZHIPU_ONLY = { ZHIPU_API_KEY: 'test-zhipu-key' };
-/** 整条链里只有硅基流动一个有 Key 的条目 */
-const SF_ONLY = { SILICONFLOW_API_KEY: 'test-siliconflow-key' };
+/** 整条链里只有 DeepSeek 一个有 Key 的条目 */
+const DEEPSEEK_ONLY = { DEEPSEEK_API_KEY: 'test-deepseek-key' };
 
 // ─── 上游 LLM mock（OpenAI-compatible SSE） ───
 
@@ -181,6 +232,33 @@ const toolCallSse = (args: Record<string, unknown>, callId = 'call_1'): string =
     role: 'assistant', content: '',
     tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: 'site_search', arguments: JSON.stringify(args) } }],
   }, 'tool_calls') + 'data: [DONE]\n\n';
+
+/** 一步里并发两个 site_search 调用（不同查询）——DeepSeek 官方在 tool_choice=required 下的实测行为（2027-01-01） */
+const dualToolCallSse = (query1 = '融资', query2 = '部署'): string =>
+  chunkLine({
+    role: 'assistant', content: '',
+    tool_calls: [
+      { index: 0, id: 'call_1', type: 'function', function: { name: 'site_search', arguments: JSON.stringify({ query: query1 }) } },
+      { index: 1, id: 'call_2', type: 'function', function: { name: 'site_search', arguments: JSON.stringify({ query: query2 }) } },
+    ],
+  }, 'tool_calls') + 'data: [DONE]\n\n';
+
+/**
+ * 两个工具调用的**真实流式形态**：arguments 跨多个增量给、第二个调用只有第一块带 id / name
+ * （上游按 token 吐 arguments；toolCallSse / dualToolCallSse 是一整块给全的简化形态）。query1 须含一个空格
+ */
+const streamedDualToolCallSse = (query1 = '融资 新闻', query2 = '部署'): string => {
+  const [head, ...tail] = query1.split(' ');
+  return [
+    chunkLine({ role: 'assistant', content: '', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'site_search', arguments: '' } }] }),
+    chunkLine({ tool_calls: [{ index: 0, function: { arguments: '{"query":"' } }] }),
+    chunkLine({ tool_calls: [{ index: 0, function: { arguments: head } }] }),
+    chunkLine({ tool_calls: [{ index: 0, function: { arguments: `${tail.length ? ` ${tail.join(' ')}` : ''}"}` } }] }),
+    chunkLine({ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'site_search', arguments: JSON.stringify({ query: query2 }) } }] }),
+    chunkLine({}, 'tool_calls'),
+    'data: [DONE]\n\n',
+  ].join('');
+};
 
 /** 只有 finish、没有任何内容（思维链吃光预算 / 空回答的真实形态） */
 const emptySse = () => chunkLine({}, 'length') + 'data: [DONE]\n\n';
@@ -234,7 +312,7 @@ function slowThenHangResponse(firstText: string): Response {
   return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
-/** 一块思维链（reasoning_content，Qwen/智谱风格） */
+/** 一块思维链（reasoning_content，智谱 / DeepSeek 风格；deepseek-flash 与 glm-4.x-flash 默认都开思考） */
 const reasoningSse = (text: string, finish: string | null = null): string =>
   chunkLine({ role: 'assistant', content: '', reasoning_content: text }, finish) + 'data: [DONE]\n\n';
 
@@ -276,18 +354,21 @@ const errorResponse = (status: number) => new Response(JSON.stringify({ error: {
 });
 
 /**
- * 硅基流动的错误体是顶层的 { code, message }（不包在 error 里），两个站点同形。
- * 2026-12-25 国际站实测：余额不足 → 402 { code: 30001, message: "Sorry, your account balance is insufficient" }；
- * 限流 → 429 { code: 50601 | 50602, message: "RPM limit reached" | "TPM limit reached" }。
- * 2026-12-26 国内站实测：模型不存在 → 400 { code: 20012, message: "Model does not exist. Please check it carefully." }。
+ * DeepSeek 官方的错误体是 OpenAI 形态——嵌套的 error 对象（不是硅基流动那种顶层的 { code, message, data }）。
+ * 2027-01-01 实测：模型名错误 → 400 { error: { type: "invalid_request_error", code: "invalid_request_error",
+ * message: "The supported API model names are …", param: null } }；Key 无效 → 401 { error: { type: "authentication_error",
+ * code: "authentication_error", … } }。余额不足按官方文档是 402（Insufficient Balance）。
+ * 402 / 429 的 code 与各家 message 的具体文字只是占位（没抓过原文）：failover 只按状态码归类，不依赖错误体的形状。
  */
-const siliconflowError = (status: number, code: number, message: string) => new Response(
-  JSON.stringify({ code, message, data: null }), { status, headers: { 'content-type': 'application/json' } },
+const deepseekError = (status: number, code: string, message: string) => new Response(
+  JSON.stringify({ error: { message, type: code, param: null, code } }), { status, headers: { 'content-type': 'application/json' } },
 );
-const SF_BALANCE_ERROR = 'Sorry, your account balance is insufficient';
+const DS_MODEL_ERROR = 'The supported API model names are …';
+const DS_AUTH_ERROR = 'Authentication Fails, Your api key is invalid';
+const DS_BALANCE_ERROR = 'Insufficient Balance';
 
 /** 有 Key 的 provider 条目 id（与 llm-providers.ts 的 KEYED_PROVIDERS 一一对应） */
-type KeyedProviderId = 'siliconflow' | 'zhipu' | 'zhipu-4.5-flash';
+type KeyedProviderId = 'deepseek' | 'zhipu' | 'zhipu-4.5-flash';
 
 interface UpstreamCall {
   provider: KeyedProviderId;
@@ -300,11 +381,11 @@ interface UpstreamCall {
 type UpstreamHandler = (call: UpstreamCall, index: number) => Response | Promise<Response>;
 
 /**
- * 一次上游请求属于哪个条目：硅基流动看主机；智谱两个条目（glm-4.7-flash / glm-4.5-flash）共用地址与 Key，
+ * 一次上游请求属于哪个条目：DeepSeek 看主机；智谱两个条目（glm-4.7-flash / glm-4.5-flash）共用地址与 Key，
  * 只能按请求体的 model 区分。
  */
 function routeUpstream(url: string, body: Record<string, any>): KeyedProviderId {
-  if (url.includes('siliconflow')) return 'siliconflow';
+  if (url.includes('deepseek')) return 'deepseek';
   return body.model === 'glm-4.5-flash' ? 'zhipu-4.5-flash' : 'zhipu';
 }
 
@@ -720,22 +801,23 @@ async function main() {
   console.log('\n── 测试: failover —— 首个内容事件之前失败 → 切下一家（mock fetch → 真实 openai-compatible provider） ──\n');
 
   const ZHIPU_URL = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
-  // 硅基流动**国内站**：2026-12-26 用户的 Key 换成国内站账号的，.com 与 .cn 的账号 / Key 不互通（.com → 401）
-  const SILICONFLOW_URL = 'https://api.siliconflow.cn/v1/chat/completions';
+  // DeepSeek 官方：OpenAI 兼容，但 base URL 是 https://api.deepseek.com——路径**没有** /v1 段（2027-01-01 实测；
+  // openai-compatible 只在 baseURL 后面拼 /chat/completions，不会自动补版本段）
+  const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
 
   {
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => errorResponse(429), zhipu: polite('备用回答') });
+    const up = mockUpstream({ deepseek: () => errorResponse(429), zhipu: polite('备用回答') });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const r = await ask(env, {}, { fetch: up.fetch });
     assert(r.status === 200 && textOf(parseSse(r.text)) === '备用回答', `14a. 首家 429 → 切到智谱并流式返回，实际 ${r.status} ${textOf(parseSse(r.text))}`);
-    assert(up.calls.map(c => c.provider).join(',') === 'siliconflow,zhipu,zhipu', `14b. 顺序 SiliconFlow → 智谱（一次成功的问答 = 检索步 + 回答步），实际 ${up.calls.map(c => c.provider)}`);
+    assert(up.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu', `14b. 顺序 DeepSeek → 智谱（一次成功的问答 = 检索步 + 回答步），实际 ${up.calls.map(c => c.provider)}`);
     assert(up.calls[1].url === ZHIPU_URL && up.calls[1].auth === 'Bearer test-zhipu-key', '14c. 智谱用智谱的 Key 打智谱的地址');
-    assert(up.calls[0].url === SILICONFLOW_URL && up.calls[0].auth === 'Bearer test-siliconflow-key' && new URL(up.calls[0].url).host === 'api.siliconflow.cn', `14d. 硅基流动用硅基流动的 Key，打的是国内站 api.siliconflow.cn，实际 ${up.calls[0].url}`);
-    assert(r.logs.some(l => l.includes('stage=agent provider=siliconflow fail reason=http_429')), `14e. 日志记录切换原因，实际 ${JSON.stringify(r.logs)}`);
+    assert(up.calls[0].url === DEEPSEEK_URL && up.calls[0].auth === 'Bearer test-deepseek-key' && new URL(up.calls[0].url).host === 'api.deepseek.com', `14d. DeepSeek 用 DeepSeek 的 Key，打的是官方 api.deepseek.com（路径 /chat/completions、没有 /v1），实际 ${up.calls[0].url}`);
+    assert(r.logs.some(l => l.includes('stage=agent provider=deepseek fail reason=http_429')), `14e. 日志记录切换原因，实际 ${JSON.stringify(r.logs)}`);
     assert(!r.text.includes('upstream said no') && !r.logs.some(l => l.includes('upstream said no')), '14f. 上游错误原文既不出站也不进日志');
-    assert(!r.text.includes('test-zhipu-key') && !r.text.includes('test-siliconflow-key'), '14g. 响应里不含 Key');
+    assert(!r.text.includes('test-zhipu-key') && !r.text.includes('test-deepseek-key'), '14g. 响应里不含 Key');
     assert(getLastGoodProviderIdForTests() === 'zhipu', '14h. 成功的一家成为 last-known-good');
   }
 
@@ -754,10 +836,10 @@ async function main() {
     for (const [label, handler, reason] of cases) {
       resetWikiAskStateForTests();
       const ai = mockAIBinding();
-      const up = mockUpstream({ siliconflow: handler, zhipu: polite('备用回答') });
+      const up = mockUpstream({ deepseek: handler, zhipu: polite('备用回答') });
       const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
       const r = await ask(env, {}, { fetch: up.fetch });
-      const failLog = r.logs.find(l => l.includes('provider=siliconflow fail'));
+      const failLog = r.logs.find(l => l.includes('provider=deepseek fail'));
       assert(
         r.status === 200 && textOf(parseSse(r.text)) === '备用回答' && up.calls.length === 3 && !!failLog && failLog.includes(`reason=${reason}`),
         `15. ${label} → 切到智谱，实际 status=${r.status} calls=${up.calls.map(c => c.provider)} logs=${JSON.stringify(r.logs)}`
@@ -771,14 +853,14 @@ async function main() {
     await ask(makeEnv(mockAIBinding(), mockVectorize(mockAIBinding(), DEFAULT_MATCHES).binding, ZHIPU_ONLY), {}, { fetch: upOnlyZhipu.fetch });
     assert(upOnlyZhipu.calls.map(c => c.provider).join(',') === 'zhipu,zhipu', `16a. 只配智谱 Key → 只调智谱（glm-4.7-flash 一家就答上了，不涉及 4.5-flash），实际 ${upOnlyZhipu.calls.map(c => c.provider)}`);
 
-    const upOnlySf = mockUpstream({ siliconflow: polite('ok') });
-    await ask(makeEnv(mockAIBinding(), mockVectorize(mockAIBinding(), DEFAULT_MATCHES).binding, SF_ONLY), {}, { fetch: upOnlySf.fetch });
-    assert(upOnlySf.calls.map(c => c.provider).join(',') === 'siliconflow,siliconflow', `16b. 只配硅基流动 Key → 只调硅基流动，实际 ${upOnlySf.calls.map(c => c.provider)}`);
+    const upOnlyDs = mockUpstream({ deepseek: polite('ok') });
+    await ask(makeEnv(mockAIBinding(), mockVectorize(mockAIBinding(), DEFAULT_MATCHES).binding, DEEPSEEK_ONLY), {}, { fetch: upOnlyDs.fetch });
+    assert(upOnlyDs.calls.map(c => c.provider).join(',') === 'deepseek,deepseek', `16b. 只配 DeepSeek Key → 只调 DeepSeek，实际 ${upOnlyDs.calls.map(c => c.provider)}`);
 
     // Key 是空白串 → 视为未配置（不让一把空 Key 占掉一次尝试）
     const upBlank = mockUpstream({ zhipu: polite('ok') });
     const aiBlank = mockAIBinding();
-    const rBlank = await ask(makeEnv(aiBlank, mockVectorize(aiBlank, DEFAULT_MATCHES).binding, { SILICONFLOW_API_KEY: '   ', ZHIPU_API_KEY: 'test-zhipu-key' }), {}, { fetch: upBlank.fetch });
+    const rBlank = await ask(makeEnv(aiBlank, mockVectorize(aiBlank, DEFAULT_MATCHES).binding, { DEEPSEEK_API_KEY: '   ', ZHIPU_API_KEY: 'test-zhipu-key' }), {}, { fetch: upBlank.fetch });
     assert(rBlank.status === 200 && upBlank.calls.length === 2 && upBlank.calls.every(c => c.provider === 'zhipu'), `16c. 空白 Key 视为未配置，实际 ${rBlank.status} ${upBlank.calls.map(c => c.provider)}`);
 
     // 只配 ZHIPU_API_KEY = 两个条目（glm-4.7-flash、glm-4.5-flash，同地址同 Key，只是 model 不同）：
@@ -803,11 +885,11 @@ async function main() {
 
     // 缺 ZHIPU_API_KEY（或为空白）→ 两个智谱条目一起跳过
     resetWikiAskStateForTests();
-    const upNoZhipu = mockUpstream({ siliconflow: polite('只有硅基流动') });
+    const upNoZhipu = mockUpstream({ deepseek: polite('只有 DeepSeek') });
     const aiNoZhipu = mockAIBinding();
-    const rNoZhipu = await ask(makeEnv(aiNoZhipu, mockVectorize(aiNoZhipu, DEFAULT_MATCHES).binding, { SILICONFLOW_API_KEY: 'test-siliconflow-key', ZHIPU_API_KEY: '   ' }), {}, { fetch: upNoZhipu.fetch });
-    assert(rNoZhipu.status === 200 && upNoZhipu.calls.length === 2 && upNoZhipu.calls.every(c => c.provider === 'siliconflow'), `16j. 空白的 ZHIPU_API_KEY → 两个智谱条目都跳过（只调硅基流动），实际 ${upNoZhipu.calls.map(c => c.provider)}`);
-    const upNoKey = mockUpstream({ siliconflow: () => { throw new Error('TEST: no key configured'); } });
+    const rNoZhipu = await ask(makeEnv(aiNoZhipu, mockVectorize(aiNoZhipu, DEFAULT_MATCHES).binding, { DEEPSEEK_API_KEY: 'test-deepseek-key', ZHIPU_API_KEY: '   ' }), {}, { fetch: upNoZhipu.fetch });
+    assert(rNoZhipu.status === 200 && upNoZhipu.calls.length === 2 && upNoZhipu.calls.every(c => c.provider === 'deepseek'), `16j. 空白的 ZHIPU_API_KEY → 两个智谱条目都跳过（只调 DeepSeek），实际 ${upNoZhipu.calls.map(c => c.provider)}`);
+    const upNoKey = mockUpstream({ deepseek: () => { throw new Error('TEST: no key configured'); } });
     const aiNoKey = mockAIBinding();
     const rNoKey = await ask(makeEnv(aiNoKey, mockVectorize(aiNoKey, DEFAULT_MATCHES).binding), {}, { fetch: upNoKey.fetch });
     assert(rNoKey.status === 200 && upNoKey.calls.length === 0 && rNoKey.logs.some(l => l.includes('stage=agent skipped (no API key configured)')), `16k. 一把 Key 都没有 → 三个条目全部跳过、直接进 Workers AI 兜底，实际 ${JSON.stringify(rNoKey.logs)}`);
@@ -819,34 +901,34 @@ async function main() {
     // 「智谱 down」= 端点级故障，glm-4.7-flash 与 glm-4.5-flash 一样会失败（只给 zhipu 的 handler，4.5-flash 沿用）
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const state = { siliconflowDown: true, zhipuDown: false };
+    const state = { deepseekDown: true, zhipuDown: false };
     const up = mockUpstream({
-      siliconflow: (call, index) => (state.siliconflowDown ? errorResponse(429) : polite('硅基回答')(call, index)),
+      deepseek: (call, index) => (state.deepseekDown ? errorResponse(429) : polite('DeepSeek 回答')(call, index)),
       zhipu: (call, index) => (state.zhipuDown ? errorResponse(500) : polite('智谱回答')(call, index)),
     });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
 
     const r1 = await ask(env, {}, { fetch: up.fetch });
-    assert(textOf(parseSse(r1.text)) === '智谱回答' && up.calls.map(c => c.provider).join(',') === 'siliconflow,zhipu,zhipu', `17a. 第 1 次从硅基流动开始、429 后切智谱，实际 ${up.calls.map(c => c.provider)}`);
+    assert(textOf(parseSse(r1.text)) === '智谱回答' && up.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu', `17a. 第 1 次从 DeepSeek 开始、429 后切智谱，实际 ${up.calls.map(c => c.provider)}`);
 
     let from = up.calls.length;
     const r2 = await ask(env, {}, { fetch: up.fetch });
     assert(textOf(parseSse(r2.text)) === '智谱回答' && up.calls.slice(from).map(c => c.provider).join(',') === 'zhipu,zhipu', `17b. 粘性：智谱成功过 → 下次直接从智谱开始，实际 ${up.calls.slice(from).map(c => c.provider)}`);
 
     state.zhipuDown = true;
-    state.siliconflowDown = false;
+    state.deepseekDown = false;
     from = up.calls.length;
     const r3 = await ask(env, {}, { fetch: up.fetch });
-    // 从 last-known-good（zhipu）起：zhipu → zhipu-4.5-flash → 越界回绕到 siliconflow
-    assert(textOf(parseSse(r3.text)) === '硅基回答' && up.calls.slice(from).map(c => c.provider).join(',') === 'zhipu,zhipu-4.5-flash,siliconflow,siliconflow', `17c. 智谱这次失败（两个模型都失败）→ 按规范顺序试完再回绕到硅基流动，实际 ${up.calls.slice(from).map(c => c.provider)}`);
-    assert(getLastGoodProviderIdForTests() === 'siliconflow', '17d. last-known-good 更新为最近成功的一家');
+    // 从 last-known-good（zhipu）起：zhipu → zhipu-4.5-flash → 越界回绕到 deepseek
+    assert(textOf(parseSse(r3.text)) === 'DeepSeek 回答' && up.calls.slice(from).map(c => c.provider).join(',') === 'zhipu,zhipu-4.5-flash,deepseek,deepseek', `17c. 智谱这次失败（两个模型都失败）→ 按规范顺序试完再回绕到 DeepSeek，实际 ${up.calls.slice(from).map(c => c.provider)}`);
+    assert(getLastGoodProviderIdForTests() === 'deepseek', '17d. last-known-good 更新为最近成功的一家');
 
     state.zhipuDown = false;
     from = up.calls.length;
     await ask(env, {}, { fetch: up.fetch });
-    assert(up.calls.slice(from).map(c => c.provider).join(',') === 'siliconflow,siliconflow', `17e. 现在从硅基流动开始，实际 ${up.calls.slice(from).map(c => c.provider)}`);
+    assert(up.calls.slice(from).map(c => c.provider).join(',') === 'deepseek,deepseek', `17e. 现在从 DeepSeek 开始，实际 ${up.calls.slice(from).map(c => c.provider)}`);
 
-    assert(KEYED_PROVIDERS.map(p => p.id).join(',') === 'siliconflow,zhipu,zhipu-4.5-flash', `17f. 链的规范顺序 = SiliconFlow → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash，实际 ${KEYED_PROVIDERS.map(p => p.id)}`);
+    assert(KEYED_PROVIDERS.map(p => `${p.id}(${p.model})`).join(' → ') === 'deepseek(deepseek-flash) → zhipu(glm-4.7-flash) → zhipu-4.5-flash(glm-4.5-flash)', `17f. 链的规范顺序 = deepseek(deepseek-flash) → zhipu(glm-4.7-flash) → zhipu-4.5-flash(glm-4.5-flash) → workers-ai（末位兜底不在 KEYED_PROVIDERS 里），实际 ${KEYED_PROVIDERS.map(p => `${p.id}(${p.model})`).join(' → ')}`);
 
     // 从链尾（zhipu-4.5-flash）起且它失败 → 回绕到链首
     resetWikiAskStateForTests();
@@ -855,11 +937,23 @@ async function main() {
     const aiWarm = mockAIBinding();
     await ask(makeEnv(aiWarm, mockVectorize(aiWarm, DEFAULT_MATCHES).binding, ZHIPU_ONLY), {}, { fetch: upWarm.fetch });
     assert(getLastGoodProviderIdForTests() === 'zhipu-4.5-flash', `17g. 链尾的 zhipu-4.5-flash 成功后成为 last-known-good，实际 ${getLastGoodProviderIdForTests()}`);
-    // 同一个 isolate（last-known-good 保留）且三把都在：从 4.5-flash 开始；它这次失败 → 越界回绕到链首 siliconflow
+    // 同一个 isolate（last-known-good 保留）且两把 Key 都在：从 4.5-flash 开始；它这次失败 → 越界回绕到链首 deepseek
     const aiTail = mockAIBinding();
-    const upTail = mockUpstream({ siliconflow: polite('硅基回答'), 'zhipu-4.5-flash': () => errorResponse(429) });
+    const upTail = mockUpstream({ deepseek: polite('DeepSeek 回答'), 'zhipu-4.5-flash': () => errorResponse(429) });
     const rTail = await ask(makeEnv(aiTail, mockVectorize(aiTail, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upTail.fetch });
-    assert(textOf(parseSse(rTail.text)) === '硅基回答' && upTail.calls.map(c => c.provider).join(',') === 'zhipu-4.5-flash,siliconflow,siliconflow', `17h. 从链尾开始、失败后回绕到链首，实际 ${upTail.calls.map(c => c.provider)}`);
+    assert(textOf(parseSse(rTail.text)) === 'DeepSeek 回答' && upTail.calls.map(c => c.provider).join(',') === 'zhipu-4.5-flash,deepseek,deepseek', `17h. 从链尾开始、失败后回绕到链首，实际 ${upTail.calls.map(c => c.provider)}`);
+    resetWikiAskStateForTests();
+
+    // 线上 isolate 内存里可能还记着一个已经不在链里的 provider id：2027-01-01 硅基流动整体移除，旧 isolate 的
+    // last-known-good 可能仍是 'siliconflow'（它随 isolate 存活，不随新代码部署重置）。陈旧 id 按「记不住」处理
+    // → 回落到规范顺序（从链首 deepseek 起），不报错、不漏掉任何一家；随后被成功的一家覆盖
+    resetWikiAskStateForTests();
+    markProviderGood('siliconflow');
+    const staleIdSet = getLastGoodProviderIdForTests() === 'siliconflow'; // 前置：陈旧 id 确实写进了 isolate 内存
+    const upStale = mockUpstream({ deepseek: () => errorResponse(429), zhipu: polite('陈旧 id 回落后由智谱接管的回答') });
+    const rStale = await ask(makeEnv(mockAIBinding(), mockVectorize(mockAIBinding(), DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upStale.fetch });
+    assert(staleIdSet && textOf(parseSse(rStale.text)) === '陈旧 id 回落后由智谱接管的回答' && upStale.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu', `17i. last-known-good 是已不在链里的 id（siliconflow）→ 从链首 deepseek 起按规范顺序尝试，实际 ${upStale.calls.map(c => c.provider)}`);
+    assert(rStale.logs.some(l => l.includes('stage=agent provider=deepseek fail reason=http_429')) && getLastGoodProviderIdForTests() === 'zhipu', `17j. 陈旧 id 被成功的一家覆盖（下次从智谱开始），实际 ${JSON.stringify(rStale.logs)} last=${getLastGoodProviderIdForTests()}`);
     resetWikiAskStateForTests();
   }
 
@@ -867,14 +961,14 @@ async function main() {
     // 首 token 超时：上游 200 但迟迟不出内容
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => hangResponse(), zhipu: polite('超时后切换的回答') });
+    const up = mockUpstream({ deepseek: () => hangResponse(), zhipu: polite('超时后切换的回答') });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const t0 = Date.now();
     const r = await ask(env, {}, { fetch: up.fetch, firstEventTimeoutMs: 40 });
     const elapsed = Date.now() - t0;
     assert(r.status === 200 && textOf(parseSse(r.text)) === '超时后切换的回答', `18a. 首 token 超时 → 切到智谱，实际 ${r.status} ${textOf(parseSse(r.text))}`);
     assert(elapsed < 5000, `18b. 没有真等 20 秒（注入 40ms），实际 ${elapsed}ms`);
-    assert(r.logs.some(l => l.includes('provider=siliconflow fail reason=timeout')), `18c. 日志 reason=timeout，实际 ${JSON.stringify(r.logs)}`);
+    assert(r.logs.some(l => l.includes('provider=deepseek fail reason=timeout')), `18c. 日志 reason=timeout，实际 ${JSON.stringify(r.logs)}`);
     assert(!!up.calls[0].signal && up.calls[0].signal.aborted === true, '18d. 放弃时用 AbortController 取消了上游请求（不泄漏连接）');
   }
 
@@ -936,19 +1030,19 @@ async function main() {
   {
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => errorResponse(429), zhipu: polite('ok') });
+    const up = mockUpstream({ deepseek: () => errorResponse(429), zhipu: polite('ok') });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const question = '十一月的日报提到了哪些融资？';
     await ask(env, { messages: [simpleMsg('user', question)] }, { fetch: up.fetch });
 
-    const sf = up.calls[0].body;
+    const ds = up.calls[0].body;
     const zp = up.calls[1].body;
-    assert(sf.model === 'Qwen/Qwen3-8B' && sf.enable_thinking === false, `21a. SiliconFlow：Qwen3-8B + enable_thinking=false，实际 ${JSON.stringify({ model: sf.model, enable_thinking: sf.enable_thinking })}`);
-    assert(!('thinking' in sf), '21b. SiliconFlow 不带智谱私有的 thinking 参数');
+    assert(ds.model === 'deepseek-flash' && JSON.stringify(ds.thinking) === JSON.stringify({ type: 'disabled' }), `21a. DeepSeek：deepseek-flash + thinking.type=disabled（deepseek-flash 默认开思考、强度 high，关掉），实际 ${JSON.stringify({ model: ds.model, thinking: ds.thinking })}`);
+    assert(!('enable_thinking' in ds), `21b. DeepSeek 不带 enable_thinking（那是硅基流动 / Workers AI 的参数形态，链里已没有硅基流动），实际 ${JSON.stringify(ds.enable_thinking)}`);
     assert(zp.model === 'glm-4.7-flash' && JSON.stringify(zp.thinking) === JSON.stringify({ type: 'disabled' }), `21c. 智谱：glm-4.7-flash + thinking.type=disabled，实际 ${JSON.stringify({ model: zp.model, thinking: zp.thinking })}`);
-    assert(!('enable_thinking' in zp), '21d. 智谱不带 SiliconFlow 的 enable_thinking 参数');
+    assert(!('enable_thinking' in zp), '21d. 智谱不带 enable_thinking（有 Key 的三个条目关思维链的参数同形，都是 thinking.type=disabled）');
 
-    for (const [label, body] of [['硅基流动', sf], ['智谱', zp]] as const) {
+    for (const [label, body] of [['DeepSeek', ds], ['智谱', zp]] as const) {
       assert(body.stream === true && body.max_tokens === 1024, `22a. ${label}：stream=true、max_tokens=1024，实际 ${JSON.stringify({ stream: body.stream, max_tokens: body.max_tokens })}`);
       assert(Array.isArray(body.tools) && body.tools[0]?.function?.name === 'site_search', `22b. ${label}：声明 site_search 工具，实际 ${JSON.stringify(body.tools)}`);
       const roles = (body.messages as Array<Record<string, unknown>>).map(m => m.role).join(',');
@@ -1164,11 +1258,11 @@ async function main() {
     // 有 Key 的 provider 全失败 → 走 Workers AI 无工具管线（「智谱 down」对两个模型一样：只给 zhipu 的 handler）
     resetWikiAskStateForTests();
     const ai = mockAIBinding(() => workersAiStream('兜底接管'));
-    const up = mockUpstream({ siliconflow: () => errorResponse(429), zhipu: () => errorResponse(500) });
+    const up = mockUpstream({ deepseek: () => errorResponse(429), zhipu: () => errorResponse(500) });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const r = await ask(env, {}, { fetch: up.fetch });
     assert(r.status === 200 && textOf(parseSse(r.text)) === '兜底接管', `30a. 有 Key 的三个条目都失败 → Workers AI 接管，实际 ${r.status} "${textOf(parseSse(r.text))}"`);
-    assert(up.calls.map(c => c.provider).join(',') === 'siliconflow,zhipu,zhipu-4.5-flash' && ai.runs.some(x => (x.inputs as { stream?: unknown }).stream === true), `30b. 按规范顺序试完三个条目再进兜底，实际 ${up.calls.map(c => c.provider)}`);
+    assert(up.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu-4.5-flash' && ai.runs.some(x => (x.inputs as { stream?: unknown }).stream === true), `30b. 按规范顺序试完三个条目再进兜底，实际 ${up.calls.map(c => c.provider)}`);
     assert(r.logs.some(l => l.includes('provider=zhipu fail reason=http_500')) && r.logs.some(l => l.includes('provider=zhipu-4.5-flash fail reason=http_500')) && r.logs.some(l => l.includes('stage=workers-ai provider=workers-ai ok')), `30c. 日志可见阶段切换（两个智谱条目各一条），实际 ${JSON.stringify(r.logs)}`);
   }
 
@@ -1176,7 +1270,7 @@ async function main() {
     // 全链失败 → 降级纯检索 JSON（与 /wiki/search 同形）
     resetWikiAskStateForTests();
     const ai = mockAIBinding(); // chat → 非流式空对象 → 空回答
-    const up = mockUpstream({ siliconflow: () => errorResponse(429), zhipu: () => errorResponse(503) });
+    const up = mockUpstream({ deepseek: () => errorResponse(429), zhipu: () => errorResponse(503) });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const r = await ask(env, { messages: [simpleMsg('user', '十一月的融资')] }, { fetch: up.fetch });
     const body = r.json();
@@ -1263,7 +1357,7 @@ async function main() {
   {
     // 客户端已断开：不读 body、不做任何上游调用
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => sseResponse(textSse('x')), zhipu: () => sseResponse(textSse('x')) });
+    const up = mockUpstream({ deepseek: () => sseResponse(textSse('x')), zhipu: () => sseResponse(textSse('x')) });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const ac = new AbortController();
     ac.abort(new Error('client gone'));
@@ -1275,7 +1369,7 @@ async function main() {
     // 等首 token 期间客户端断开 → 取消上游、不切下一家
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => hangResponse(), zhipu: () => sseResponse(textSse('不该被调用')) });
+    const up = mockUpstream({ deepseek: () => hangResponse(), zhipu: () => sseResponse(textSse('不该被调用')) });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(new Error('client gone')), 20);
@@ -1283,7 +1377,7 @@ async function main() {
     const res = await handleWikiAsk(askRequest({ signal: ac.signal }), env, { fetch: up.fetch, log: m => logs.push(m), firstEventTimeoutMs: 5000 });
     clearTimeout(timer);
     assert(res.status === 499, `34b. 等待首 token 时断开 → 499，实际 ${res.status}`);
-    assert(up.calls.length === 1 && up.calls[0].provider === 'siliconflow' && up.calls[0].signal?.aborted === true, `34c. 取消了在途的上游请求且不再切换，实际 ${up.calls.map(c => c.provider)} aborted=${up.calls[0]?.signal?.aborted}`);
+    assert(up.calls.length === 1 && up.calls[0].provider === 'deepseek' && up.calls[0].signal?.aborted === true, `34c. 取消了在途的上游请求且不再切换，实际 ${up.calls.map(c => c.provider)} aborted=${up.calls[0]?.signal?.aborted}`);
     assert(logs.some(l => l.includes('reason=aborted')), `34d. 日志 reason=aborted，实际 ${JSON.stringify(logs)}`);
     resetWikiAskStateForTests();
   }
@@ -1362,7 +1456,7 @@ async function main() {
     resetWikiAskStateForTests();
     const ai = mockAIBinding(() => workersAiStream('兜底恢复的答案[3]。'));
     const up = mockUpstream({
-      siliconflow: scripted(() => errorResponse(429), () => errorResponse(429)), // agent：第一步调工具、第二步 429；恢复（若被轮到）：再 429
+      deepseek: scripted(() => errorResponse(429), () => errorResponse(429)), // agent：第一步调工具、第二步 429；恢复（若被轮到）：再 429
       zhipu: () => errorResponse(500),
       'zhipu-4.5-flash': () => errorResponse(503),
     });
@@ -1370,7 +1464,7 @@ async function main() {
     const r = await ask(env, {}, { fetch: up.fetch });
     const chunks = parseSse(r.text);
     assert(textOf(chunks) === '兜底恢复的答案[3]。', `36a. 有 Key 的候选都答不上来 → Workers AI 恢复接管，实际 "${textOf(chunks)}"`);
-    assert(up.calls.map(c => c.provider).join(',') === 'siliconflow,siliconflow,zhipu,zhipu-4.5-flash', `36b. 顺序：siliconflow agent×2 → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash（都是「其它家」，按规范顺序）；刚失败的 siliconflow 不再重试，实际 ${up.calls.map(c => c.provider)}`);
+    assert(up.calls.map(c => c.provider).join(',') === 'deepseek,deepseek,zhipu,zhipu-4.5-flash', `36b. 顺序：deepseek agent×2 → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash（都是「其它家」，按规范顺序）；刚失败的 deepseek 不再重试，实际 ${up.calls.map(c => c.provider)}`);
     assert(chatRuns(ai).length === 1 && up.calls.filter(c => isToolless(c.body)).length === 2, `36c. 恢复共 3 次尝试（= 上限：其它两家 + Workers AI），实际 keyed=${up.calls.filter(c => isToolless(c.body)).length} workers-ai=${chatRuns(ai).length}`);
     const inputs = chatRuns(ai)[0]?.inputs as Record<string, unknown> | undefined; // 实现回归（Workers AI 被截掉）时为 undefined → 下面用清晰的 FAIL 报出
     assert(!!inputs && JSON.stringify(inputs.chat_template_kwargs) === JSON.stringify({ enable_thinking: false }) && inputs.tools === undefined && String((inputs.messages as Array<Record<string, unknown>> | undefined)?.[0]?.content ?? '').includes('文章甲的正文内容'), `36d. Workers AI 恢复请求：带检索上下文、关闭思维链、无工具，实际 ${JSON.stringify(inputs ? { chat_template_kwargs: inputs.chat_template_kwargs, tools: inputs.tools } : null)}`);
@@ -1379,23 +1473,23 @@ async function main() {
       return m ? [`${m[1]} / ${m[2]} ${m[3]}${m[4] ? ` ${m[4]}` : ''}`] : [];
     });
     assert(attempts.join(' | ') === 'http_429 / zhipu fail http_500 | http_429 / zhipu-4.5-flash fail http_503 | http_429 / workers-ai ok', `36e. 每次恢复尝试一条日志（触发原因 + 候选 + 结果，不含上游原文），实际 ${JSON.stringify(r.logs.filter(l => l.includes('stage=recover')))}`);
-    assert(getLastGoodProviderIdForTests() === 'siliconflow', '36f. 恢复没答上来的两家不改写 last-known-good');
+    assert(getLastGoodProviderIdForTests() === 'deepseek', '36f. 恢复没答上来的两家不改写 last-known-good');
     // 三家有 Key 时，旧规则「其它家 → 刚失败的那家 → Workers AI 再截断」会把 Workers AI 截掉；现在它必选、且排在最后。
     // 只看「尝试」日志（attempt=<id> ok|fail），不含 start / done / exhausted 那几行
     const recoverAttempts = r.logs.filter(l => /stage=recover reason=\S+ attempt=\S+ (ok|fail)/.test(l));
-    assert(recoverAttempts.length === 3 && recoverAttempts[2].includes('attempt=workers-ai') && !recoverAttempts.some(l => l.includes('attempt=siliconflow')), `36f2. 三家有 Key：恢复候选 = [其它家×2, Workers AI]——Workers AI 仍在列且排最后，被挤掉的是刚失败的 siliconflow，实际 ${JSON.stringify(recoverAttempts.map(l => l.replace(/\(\d+ms\).*$/, '')))}`);
+    assert(recoverAttempts.length === 3 && recoverAttempts[2].includes('attempt=workers-ai') && !recoverAttempts.some(l => l.includes('attempt=deepseek')), `36f2. 三家有 Key：恢复候选 = [其它家×2, Workers AI]——Workers AI 仍在列且排最后，被挤掉的是刚失败的 deepseek，实际 ${JSON.stringify(recoverAttempts.map(l => l.replace(/\(\d+ms\).*$/, '')))}`);
     assert(r.logs.some(l => l.includes('stage=recover reason=http_429 start attempts=3')), `36f3. 日志里的候选数恒为上限 3，实际 ${JSON.stringify(r.logs.filter(l => l.includes('start attempts=')))}`);
 
     // 另一家在恢复里答上来了 → 下次请求从它开始
     resetWikiAskStateForTests();
     const up2 = mockUpstream({
-      siliconflow: scripted(() => errorResponse(429), () => errorResponse(429)),
+      deepseek: scripted(() => errorResponse(429), () => errorResponse(429)),
       zhipu: () => sseResponse(textSse('另一家补上的答案[2]。')),
     });
     const ai2 = mockAIBinding();
     const env2 = makeEnv(ai2, mockVectorize(ai2, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const r2 = await ask(env2, {}, { fetch: up2.fetch });
-    assert(textOf(parseSse(r2.text)) === '另一家补上的答案[2]。' && up2.calls.map(c => c.provider).join(',') === 'siliconflow,siliconflow,zhipu' && chatRuns(ai2).length === 0, `36g. 另一家一答上来就停：不再试下一个候选、不碰 Workers AI，实际 ${up2.calls.map(c => c.provider)}`);
+    assert(textOf(parseSse(r2.text)) === '另一家补上的答案[2]。' && up2.calls.map(c => c.provider).join(',') === 'deepseek,deepseek,zhipu' && chatRuns(ai2).length === 0, `36g. 另一家一答上来就停：不再试下一个候选、不碰 Workers AI，实际 ${up2.calls.map(c => c.provider)}`);
     assert(getLastGoodProviderIdForTests() === 'zhipu', '36h. 恢复出内容的另一家成为 last-known-good');
   }
 
@@ -1624,14 +1718,14 @@ async function main() {
     assert(ids(orderRecoveryCandidates(four, 'a')) === 'b,c', `42c. 首家失败同理，实际 ${ids(orderRecoveryCandidates(four, 'a'))}`);
     assert(ids(orderRecoveryCandidates([{ id: 'zhipu' }], 'zhipu')) === 'zhipu', '42d. 只有一家 → 它自己再试一次');
     assert(orderRecoveryCandidates([], 'x').length === 0, '42e. 没有有 Key 的 → 空（恢复只剩 Workers AI）');
-    assert(ids(orderRecoveryCandidates([{ id: 'siliconflow' }, { id: 'zhipu' }], 'zhipu')) === 'siliconflow,zhipu' && ids(orderRecoveryCandidates([{ id: 'siliconflow' }, { id: 'zhipu' }], 'siliconflow')) === 'zhipu,siliconflow', '42f. 两家：另一家在前、刚失败的一家在后');
+    assert(ids(orderRecoveryCandidates([{ id: 'deepseek' }, { id: 'zhipu' }], 'zhipu')) === 'deepseek,zhipu' && ids(orderRecoveryCandidates([{ id: 'deepseek' }, { id: 'zhipu' }], 'deepseek')) === 'zhipu,deepseek', '42f. 两家：另一家在前、刚失败的一家在后');
     assert(RECOVERY_MAX_ATTEMPTS === 3 && KEYED_PROVIDERS.every(p => p.forceFirstStepTool === true), `42g. 配置：恢复上限 3 次；${KEYED_PROVIDERS.length} 个条目都首步强制调工具`);
 
     // 线上真实的链（三个有 Key 的条目）：谁失败，Workers AI 前面都恰好是另外两家（规范顺序）
     const chain = KEYED_PROVIDERS.map(p => ({ id: p.id }));
-    assert(ids(orderRecoveryCandidates(chain, 'siliconflow')) === 'zhipu,zhipu-4.5-flash', `42h. 三家、siliconflow 失败 → [zhipu, zhipu-4.5-flash] + Workers AI，实际 ${ids(orderRecoveryCandidates(chain, 'siliconflow'))}`);
-    assert(ids(orderRecoveryCandidates(chain, 'zhipu')) === 'siliconflow,zhipu-4.5-flash', `42i. 三家、zhipu 失败 → [siliconflow, zhipu-4.5-flash] + Workers AI，实际 ${ids(orderRecoveryCandidates(chain, 'zhipu'))}`);
-    assert(ids(orderRecoveryCandidates(chain, 'zhipu-4.5-flash')) === 'siliconflow,zhipu', `42j. 三家、zhipu-4.5-flash 失败 → [siliconflow, zhipu] + Workers AI，实际 ${ids(orderRecoveryCandidates(chain, 'zhipu-4.5-flash'))}`);
+    assert(ids(orderRecoveryCandidates(chain, 'deepseek')) === 'zhipu,zhipu-4.5-flash', `42h. 三家、deepseek 失败 → [zhipu, zhipu-4.5-flash] + Workers AI，实际 ${ids(orderRecoveryCandidates(chain, 'deepseek'))}`);
+    assert(ids(orderRecoveryCandidates(chain, 'zhipu')) === 'deepseek,zhipu-4.5-flash', `42i. 三家、zhipu 失败 → [deepseek, zhipu-4.5-flash] + Workers AI，实际 ${ids(orderRecoveryCandidates(chain, 'zhipu'))}`);
+    assert(ids(orderRecoveryCandidates(chain, 'zhipu-4.5-flash')) === 'deepseek,zhipu', `42j. 三家、zhipu-4.5-flash 失败 → [deepseek, zhipu] + Workers AI，实际 ${ids(orderRecoveryCandidates(chain, 'zhipu-4.5-flash'))}`);
 
     // 不变量：无论多少家有 Key、谁失败，有 Key 的候选都不超过 RECOVERY_MAX_ATTEMPTS - 1 个 → 总有一个名额留给 Workers AI；
     // 且不重复、不凭空多出条目；刚失败的那家若在列必排最后（被截掉时先截它）
@@ -1651,13 +1745,13 @@ async function main() {
     }
     assert(checked === 21 && violations.length === 0, `42k. 不变量（0–5 家 × 每种失败方，共 ${checked} 种）：有 Key 的候选 ≤ ${RECOVERY_MAX_ATTEMPTS - 1}、无重复、刚失败的那家排最后，实际 ${JSON.stringify(violations)}`);
 
-    // 配置本身（2026-12-25 线上实测后的定稿）。条目缺失时下面用清晰的 FAIL 报出，而不是在解构上抛异常
+    // 配置本身（2027-01-01 链首换成 DeepSeek 官方后的定稿）。条目缺失时下面用清晰的 FAIL 报出，而不是在解构上抛异常
     const byId = (id: string) => KEYED_PROVIDERS.find(p => p.id === id);
-    const sf = byId('siliconflow');
+    const ds = byId('deepseek');
     const zp = byId('zhipu');
     const zp45 = byId('zhipu-4.5-flash');
-    const pick = (p: typeof KEYED_PROVIDERS[number] | undefined) => (p ? { id: p.id, baseURL: p.baseURL, model: p.model, apiKeyEnv: p.apiKeyEnv, extraBody: p.extraBody } : null);
-    assert(KEYED_PROVIDERS.length === 3 && !!sf && sf.baseURL === 'https://api.siliconflow.cn/v1' && sf.model === 'Qwen/Qwen3-8B' && sf.apiKeyEnv === 'SILICONFLOW_API_KEY' && JSON.stringify(sf.extraBody) === JSON.stringify({ enable_thinking: false }), `42l. SiliconFlow：国内站 api.siliconflow.cn/v1 + Qwen/Qwen3-8B + enable_thinking=false，实际 ${JSON.stringify(pick(sf))}`);
+    const pick = (p: typeof KEYED_PROVIDERS[number] | undefined) => (p ? { id: p.id, baseURL: p.baseURL, model: p.model, apiKeyEnv: p.apiKeyEnv, extraBody: p.extraBody, forceFirstStepTool: p.forceFirstStepTool } : null);
+    assert(KEYED_PROVIDERS.length === 3 && !!ds && ds.baseURL === 'https://api.deepseek.com' && ds.model === 'deepseek-flash' && ds.apiKeyEnv === 'DEEPSEEK_API_KEY' && JSON.stringify(ds.extraBody) === JSON.stringify({ thinking: { type: 'disabled' } }) && ds.forceFirstStepTool === true, `42l. DeepSeek：官方 api.deepseek.com（base URL 没有 /v1）+ deepseek-flash + thinking.type=disabled + 首步强制调工具，实际 ${JSON.stringify(pick(ds))}`);
     assert(zp?.model === 'glm-4.7-flash' && zp45?.model === 'glm-4.5-flash', `42m. 智谱两个条目的 id / model：zhipu = glm-4.7-flash、zhipu-4.5-flash = glm-4.5-flash，实际 ${JSON.stringify([pick(zp), pick(zp45)])}`);
     assert(!!zp && !!zp45 && zp.baseURL === 'https://open.bigmodel.cn/api/paas/v4' && zp.baseURL === zp45.baseURL && zp.apiKeyEnv === 'ZHIPU_API_KEY' && zp.apiKeyEnv === zp45.apiKeyEnv, `42n. 两个智谱条目共用地址与 Key（同一个 secret 名），实际 ${JSON.stringify([pick(zp), pick(zp45)])}`);
     assert(!!zp && !!zp45 && JSON.stringify(zp.extraBody) === JSON.stringify({ thinking: { type: 'disabled' } }) && JSON.stringify(zp45.extraBody) === JSON.stringify(zp.extraBody) && zp.forceFirstStepTool === true && zp45.forceFirstStepTool === true, `42o. 两个智谱条目：都关思维链、都首步强制调工具（required / none 在两个模型上均实测支持），实际 ${JSON.stringify([pick(zp), pick(zp45)])}`);
@@ -1684,7 +1778,7 @@ async function main() {
     assert(sysZh.includes('直接调用工具') && sysZh.includes('不要先输出'), `43d. 系统提示明确要求直接调工具、不要过渡语，实际 "${sysZh.slice(0, 120)}"`);
     await ask(env, { lang: 'en' }, { fetch: up.fetch });
     assert(String(up.calls[3].body.messages[0].content).includes('Call the tool directly'), '43e. 英文系统提示同样');
-    assert(KEYED_PROVIDERS.every(p => p.forceFirstStepTool === true) && KEYED_PROVIDERS.map(p => p.id).join(',') === 'siliconflow,zhipu,zhipu-4.5-flash', `43f. 三个条目当前都开启首步强制（智谱两个模型已实测支持；SiliconFlow 国际站未验证，不支持就把该项改成 false），实际 ${KEYED_PROVIDERS.map(p => `${p.id}:${p.forceFirstStepTool}`).join(',')}`);
+    assert(KEYED_PROVIDERS.every(p => p.forceFirstStepTool === true) && KEYED_PROVIDERS.map(p => p.id).join(',') === 'deepseek,zhipu,zhipu-4.5-flash', `43f. 三个条目当前都开启首步强制（DeepSeek 官方 deepseek-flash 与智谱两个模型均已实测支持；哪家不支持就把该项改成 false），实际 ${KEYED_PROVIDERS.map(p => `${p.id}:${p.forceFirstStepTool}`).join(',')}`);
   }
 
   {
@@ -1693,11 +1787,11 @@ async function main() {
     // 可用而留在这一家、随后才在流里报错）
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => sseResponse(reasoningSse('让我想想', 'length')), zhipu: polite('切换后的回答') });
+    const up = mockUpstream({ deepseek: () => sseResponse(reasoningSse('让我想想', 'length')), zhipu: polite('切换后的回答') });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const r = await ask(env, {}, { fetch: up.fetch });
-    assert(textOf(parseSse(r.text)) === '切换后的回答' && up.calls.map(c => c.provider).join(',') === 'siliconflow,zhipu,zhipu', `44a. 只有思维链的流不算有内容 → 提交前就切换，实际 ${up.calls.map(c => c.provider)} "${textOf(parseSse(r.text))}"`);
-    assert(r.logs.some(l => l.includes('provider=siliconflow fail reason=tool_choice')), `44b. 日志：违规（没调工具），实际 ${JSON.stringify(r.logs)}`);
+    assert(textOf(parseSse(r.text)) === '切换后的回答' && up.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu', `44a. 只有思维链的流不算有内容 → 提交前就切换，实际 ${up.calls.map(c => c.provider)} "${textOf(parseSse(r.text))}"`);
+    assert(r.logs.some(l => l.includes('provider=deepseek fail reason=tool_choice')), `44b. 日志：违规（没调工具），实际 ${JSON.stringify(r.logs)}`);
     assert(getLastGoodProviderIdForTests() === 'zhipu', '44c. 只出了思维链的一家不记为 last-known-good');
 
     // 无工具的流（恢复线）里只有思维链 → 没有违规可判，就看思维链算不算内容：不算 → 空回答 → 换下一个候选
@@ -1731,12 +1825,12 @@ async function main() {
     // C：思维链涓流——一直有 chunk 在动，但没有任何内容。首内容看门狗是总时限，不被它续命
     resetWikiAskStateForTests();
     const ai = mockAIBinding();
-    const up = mockUpstream({ siliconflow: () => reasoningTrickleResponse(5), zhipu: polite('不再干等的回答') });
+    const up = mockUpstream({ deepseek: () => reasoningTrickleResponse(5), zhipu: polite('不再干等的回答') });
     const env = makeEnv(ai, mockVectorize(ai, DEFAULT_MATCHES).binding, BOTH_KEYS);
     const t0 = Date.now();
     const r = await ask(env, {}, { fetch: up.fetch, firstEventTimeoutMs: 80 });
     const elapsed = Date.now() - t0;
-    assert(textOf(parseSse(r.text)) === '不再干等的回答' && r.logs.some(l => l.includes('provider=siliconflow fail reason=timeout')), `44h. 只有思维链在涓流 → 总时限一到判超时 → 切换，实际 "${textOf(parseSse(r.text))}" ${JSON.stringify(r.logs)}`);
+    assert(textOf(parseSse(r.text)) === '不再干等的回答' && r.logs.some(l => l.includes('provider=deepseek fail reason=timeout')), `44h. 只有思维链在涓流 → 总时限一到判超时 → 切换，实际 "${textOf(parseSse(r.text))}" ${JSON.stringify(r.logs)}`);
     assert(elapsed < 4000, `44i. 到时限即切换（注入 80ms），实际 ${elapsed}ms`);
     assert(!!up.calls[0].signal && up.calls[0].signal.aborted === true, '44j. 思维链涓流的上游请求被取消');
   }
@@ -1791,74 +1885,160 @@ async function main() {
     assert((await ask(env, { ip }, { fetch: up.fetch })).status === 200, '45h. 413 预检不消耗限流额度');
   }
 
-  console.log('\n── 测试: provider 链的三条线上实测事实（SiliconFlow 国内站 / 首内容之前按状态码切换 / 恢复候选必含 Workers AI） ──\n');
+  console.log('\n── 测试: provider 链的三条线上实测事实（DeepSeek 官方 / 首内容之前按状态码切换 / 恢复候选必含 Workers AI） ──\n');
 
   {
-    // A：SiliconFlow 打的是国内站域名（.cn）——2026-12-26 用户把 Key 换成国内站的；.com 是另一个站点，Key 不互通（实测 401）
+    // A：DeepSeek 打的是官方域名 api.deepseek.com、路径 /chat/completions——OpenAI 兼容，但 base URL 没有 /v1 段
+    //   （2027-01-01 实测；openai-compatible 只在 baseURL 后面拼 /chat/completions，不会自动补版本段）
     resetWikiAskStateForTests();
-    const upA = mockUpstream({ siliconflow: polite('硅基流动的回答') });
+    const upA = mockUpstream({ deepseek: polite('DeepSeek 的回答') });
     const aiA = mockAIBinding();
-    await ask(makeEnv(aiA, mockVectorize(aiA, DEFAULT_MATCHES).binding, SF_ONLY), {}, { fetch: upA.fetch });
-    assert(upA.calls.length === 2 && upA.calls.every(c => new URL(c.url).host === 'api.siliconflow.cn' && new URL(c.url).pathname === '/v1/chat/completions'), `46a. SiliconFlow 请求的主机是 api.siliconflow.cn（国内站）、路径 /v1/chat/completions，实际 ${upA.calls.map(c => c.url).join(',')}`);
-    assert(!upA.calls.some(c => c.url.includes('siliconflow.com')), '46b. 不再请求国际站 .com');
-    assert(upA.calls[0].body.model === 'Qwen/Qwen3-8B' && upA.calls[0].body.enable_thinking === false && upA.calls[0].body.tool_choice === 'required' && upA.calls[1].body.tool_choice === 'auto', `46c. 模型仍是 Qwen/Qwen3-8B、enable_thinking=false、首步 required / 中间步 auto（国内站实测均生效；末步 none 见 51f），实际 ${JSON.stringify(upA.calls.map(c => ({ model: c.body.model, enable_thinking: c.body.enable_thinking, tool_choice: c.body.tool_choice })))}`);
+    await ask(makeEnv(aiA, mockVectorize(aiA, DEFAULT_MATCHES).binding, DEEPSEEK_ONLY), {}, { fetch: upA.fetch });
+    assert(upA.calls.length === 2 && upA.calls.every(c => new URL(c.url).host === 'api.deepseek.com' && new URL(c.url).pathname === '/chat/completions'), `46a. DeepSeek 请求的主机是 api.deepseek.com、路径 /chat/completions（没有 /v1），实际 ${upA.calls.map(c => c.url).join(',')}`);
+    assert(upA.calls.every(c => c.auth === 'Bearer test-deepseek-key') && !upA.calls.some(c => c.url.includes('siliconflow')), `46b. 每一步都用 DEEPSEEK_API_KEY；链里已没有硅基流动的任何请求，实际 ${JSON.stringify(upA.calls.map(c => [c.url, c.auth]))}`);
+    assert(upA.calls[0].body.model === 'deepseek-flash' && upA.calls[0].body.tool_choice === 'required' && upA.calls[1].body.tool_choice === 'auto', `46c. 模型是 deepseek-flash、首步 required / 中间步 auto（官方实测均生效；末步 none 见 51f），实际 ${JSON.stringify(upA.calls.map(c => ({ model: c.body.model, tool_choice: c.body.tool_choice })))}`);
+    assert(upA.calls.every(c => JSON.stringify(c.body.thinking) === JSON.stringify({ type: 'disabled' }) && !('enable_thinking' in c.body)), `46c4. 每一步都关思考：thinking.type=disabled（deepseek-flash 默认开思考、强度 high），且不带硅基流动 / Workers AI 的 enable_thinking，实际 ${JSON.stringify(upA.calls.map(c => ({ thinking: c.body.thinking, enable_thinking: c.body.enable_thinking })))}`);
 
-    // 国内站 2026-12-26 实测的错误形态：模型不存在 → 400 { code: 20012 }。按状态码归类、在首内容之前切下一家
+    // A2：required 下 DeepSeek 会一次并发 2 个工具调用（官方实测行为，不为它加任何特殊处理）——
+    // 两个检索都执行、工具 part 与来源快照照常下发、第 2 步拿到的是两路检索的合并上下文
     resetWikiAskStateForTests();
-    const upM = mockUpstream({ siliconflow: () => siliconflowError(400, 20012, 'Model does not exist. Please check it carefully.'), zhipu: polite('模型不存在时切到的回答') });
+    const aiP = mockAIBinding();
+    const upP = mockUpstream({ deepseek: call => sseResponse(isFirstStep(call.body) ? dualToolCallSse() : textSse('两路检索综合后的答案[1][2]。')) });
+    const rP = await ask(makeEnv(aiP, mockVectorize(aiP, DEFAULT_MATCHES).binding, DEEPSEEK_ONLY), {}, { fetch: upP.fetch });
+    const chunksP = parseSse(rP.text);
+    assert(rP.status === 200 && upP.calls.length === 2 && textOf(chunksP) === '两路检索综合后的答案[1][2]。' && [...aiP.embedQueries].sort().join(',') === '融资,部署', `46c5. 首步并发 2 个工具调用：两个不同查询各检索一次、第 2 步照常作答，实际 calls=${upP.calls.length} embed=${JSON.stringify(aiP.embedQueries)} text="${textOf(chunksP)}"`);
+    assert(countTypes(chunksP, 'tool-input-available') === 2 && countTypes(chunksP, 'tool-output-available') === 2 && toolResultTexts(upP.calls[1].body).length === 2 && sourcesOf(chunksP).length === 1, `46c6. 两个工具 part 都下发了摘要；第 2 步的请求里有两份工具结果；来源表合并成一张——两路命中同一批文档（这里 mock 对任何查询返回同一组命中）时只发一次快照，命中不同文档的情形见 46n，实际 ${JSON.stringify({ parts: chunksP.filter(c => String(c.type).startsWith('tool-')).map(c => c.type), toolResults: toolResultTexts(upP.calls[1].body).length, snapshots: sourcesOf(chunksP).length })}`);
+
+    // A3：并发调用的两个查询命中**不同**文档（线上常态）。来源表是两路的并集、编号按首次出现稳定递增；
+    // 快照仍是「有变化就发一张完整快照」（design §4.1.4）——所以会发两张，后一张包含前一张，客户端同 id 原地覆盖。
+    // 检索 mock 必须用并发安全的那份（mockRetrieval），否则两路的 Vectorize 查询会串台
+    resetWikiAskStateForTests();
+    const retN = mockRetrieval(q => (q.includes('融资') ? [MATCH_A, MATCH_C] : q.includes('部署') ? [MATCH_B, MATCH_D] : []));
+    const upN = mockUpstream({ deepseek: call => sseResponse(isFirstStep(call.body) ? dualToolCallSse('融资 新闻', '部署') : textSse('两路综合[1][3]。')) });
+    const rN = await ask(makeEnvFrom(retN, DEEPSEEK_ONLY, mockR2(BASE_R2_D)), {}, { fetch: upN.fetch });
+    const chunksN = parseSse(rN.text);
+    const snapsN = sourcesOf(chunksN);
+    const finalN = snapsN[snapsN.length - 1] ?? [];
+    const nTitle = (entries: Array<Record<string, any>>) => entries.map(e => `${e.n}:${e.title}`).sort().join(',');
+    assert(rN.status === 200 && upN.calls.length === 2 && textOf(chunksN) === '两路综合[1][3]。' && [...retN.embedQueries].sort().join(',') === '融资 新闻,部署', `46n. 并发两个调用、命中不同文档：两个查询各检索一次、第 2 步照常作答，实际 calls=${upN.calls.length} embed=${JSON.stringify(retN.embedQueries)} text="${textOf(chunksN)}"`);
+    assert(snapsN.length === 2 && snapsN[0].length === 2 && finalN.length === 4 && finalN.map(e => Number(e.n)).join(',') === '1,2,3,4' && finalN.map(e => String(e.title)).sort().join(',') === 'Wiki-doc-b,文章-post-a,文章-post-c,文章-post-d', `46n2. 来源 = 两路并集、编号连续稳定：快照有两张（两路先后带来新文档），最终一张是完整的 4 条，实际 ${JSON.stringify(snapsN.map(s => s.map(e => `${e.n}:${e.title}`)))}`);
+    assert(snapsN.every((snap, i) => i === 0 || snap.length >= snapsN[i - 1].length && snapsN[i - 1].every(prev => snap.some(e => e.n === prev.n && e.title === prev.title))), `46n3. 每张快照都是完整快照且包含前一张（同 id 原地覆盖后不会丢来源），实际 ${JSON.stringify(snapsN.map(s => s.map(e => e.n)))}`);
+    const resultsN = toolResultTexts(upN.calls[1].body);
+    const modelNumTitle = (text: string) => [...text.matchAll(/^\[(\d+)\] (.+?)｜/gm)].map(m => `${m[1]}:${m[2]}`);
+    assert(resultsN.length === 2 && resultsN.map(modelNumTitle).flat().sort().join(',') === nTitle(finalN) && new Set(resultsN.map(modelNumTitle).flat()).size === 4, `46n4. 第 2 步请求回喂两份工具结果：模型看到的「编号:标题」与最终来源快照逐条一致、两路不重号，实际 ${JSON.stringify(resultsN.map(modelNumTitle))}`);
+    const replayN = await replayClient(chunksN);
+    const srcPartsN = replayN.parts.filter(p => p.type === SOURCES_DATA_TYPE);
+    const toolPartsN = replayN.parts.filter(p => p.type === 'tool-site_search');
+    const firstTextN = chunksN.findIndex(c => c.type === 'text-delta');
+    assert(replayN.errors.length === 0 && srcPartsN.length === 1 && (srcPartsN[0]?.data as Array<{ n: number }>).map(e => e.n).join(',') === '1,2,3,4' && toolPartsN.length === 2 && toolPartsN.every(p => p.state === 'output-available') && toolPartsN.map(p => String((p.input as { query?: string })?.query)).sort().join(',') === '融资 新闻,部署', `46n5. 真实客户端状态机重放：两张快照原地覆盖成一个来源 part（并集 4 条）、两个工具 part 都是 output-available、无错误，实际 ${JSON.stringify({ errors: replayN.errors, sources: srcPartsN.map(p => (p.data as Array<{ n: number }>).map(e => e.n)), tools: toolPartsN.map(p => [p.state, p.input]) })}`);
+    assert(firstTextN > 0 && chunksN.every((c, i) => c.type !== SOURCES_DATA_TYPE || i < firstTextN) && countTypes(chunksN, 'tool-output-available') === 2 && countTypes(chunksN, 'tool-input-error') === 0, `46n6. 全部快照都早于正文；两个工具 part 都带摘要 output、没有 tool-input-error，实际 ${JSON.stringify(chunksN.map(c => c.type))}`);
+
+    // A4：并发两个调用是**同一个**查询——同一请求内只检索一次（searchMemo）、来源只发一张快照；
+    // 两个 tool part 照常各有摘要；第 2 步回喂两份编号一致的结果
+    resetWikiAskStateForTests();
+    const retO = mockRetrieval(() => [MATCH_A, MATCH_C]);
+    const upO = mockUpstream({ deepseek: call => sseResponse(isFirstStep(call.body) ? dualToolCallSse('融资 新闻', '融资 新闻') : textSse('去重后作答[1][2]。')) });
+    const rO = await ask(makeEnvFrom(retO, DEEPSEEK_ONLY), {}, { fetch: upO.fetch });
+    const chunksO = parseSse(rO.text);
+    const outputsO = chunksO.filter(c => c.type === 'tool-output-available').map(c => c.output as { query: string; hitCount: number });
+    assert(rO.status === 200 && upO.calls.length === 2 && textOf(chunksO) === '去重后作答[1][2]。' && retO.embedQueries.join(',') === '融资 新闻' && retO.vectorizeRuns === 1 && sourcesOf(chunksO).length === 1, `46o. 并发两个调用、同一查询：只 embed / 检索一次、只发一张来源快照，实际 embed=${JSON.stringify(retO.embedQueries)} vec=${retO.vectorizeRuns} snapshots=${sourcesOf(chunksO).length}`);
+    assert(outputsO.length === 2 && outputsO.every(o => JSON.stringify(o) === JSON.stringify({ query: '融资 新闻', hitCount: 2 })) && toolResultTexts(upO.calls[1].body).length === 2 && toolResultTexts(upO.calls[1].body).every(t => citedNumbers(t).join(',') === '1,2'), `46o2. 两个工具 part 各带摘要（同一查询、同一命中数）；第 2 步回喂两份编号一致的结果，实际 outputs=${JSON.stringify(outputsO)} results=${JSON.stringify(toolResultTexts(upO.calls[1].body).map(t => citedNumbers(t)))}`);
+    // 同一查询检索两次后第 2 步失败 → 恢复用的请求级上下文（ctx.entries）每条只留一份
+    resetWikiAskStateForTests();
+    const upO2 = mockUpstream({
+      deepseek: call => {
+        if (isFirstStep(call.body)) return sseResponse(dualToolCallSse('融资 新闻', '融资 新闻'));
+        return isToolless(call.body) ? sseResponse(textSse('恢复答案[1][2]。')) : errorResponse(500);
+      },
+    });
+    const rO2 = await ask(makeEnvFrom(mockRetrieval(() => [MATCH_A, MATCH_C]), DEEPSEEK_ONLY), {}, { fetch: upO2.fetch });
+    const recoverSysO2 = String(((upO2.calls[2]?.body.messages as Array<Record<string, unknown>> | undefined) ?? []).find(m => m.role === 'system')?.content ?? ''); // 实现回归（没有走到恢复）时为空串 → 用清晰的 FAIL 报出
+    assert(textOf(parseSse(rO2.text)) === '恢复答案[1][2]。' && rO2.logs.some(l => l.includes('stage=recover reason=http_500 start attempts=2 entries=2 sources=2')) && citedNumbers(recoverSysO2).join(',') === '1,2', `46o3. 去重后的请求级上下文没有重复条目：恢复日志 entries=2、恢复提示里每条只出现一次，实际 ${JSON.stringify(rO2.logs.filter(l => l.includes('stage=recover')))} sys=${JSON.stringify(citedNumbers(recoverSysO2))}`);
+
+    // A5：真实的流式形态——两个调用的 arguments 跨多个增量、第二个调用只有第一块带 id / name。
+    // 上游按 token 吐 arguments，拿到的就是这种形态；SDK 要能把它拼回两个完整的调用
+    resetWikiAskStateForTests();
+    const retQ = mockRetrieval(() => DEFAULT_MATCHES);
+    const upQ = mockUpstream({ deepseek: call => sseResponse(isFirstStep(call.body) ? streamedDualToolCallSse('融资 新闻', '部署') : textSse('流式拼接后的答案。')) });
+    const rQ = await ask(makeEnvFrom(retQ, DEEPSEEK_ONLY), {}, { fetch: upQ.fetch });
+    const chunksQ = parseSse(rQ.text);
+    const inputsQ = chunksQ.filter(c => c.type === 'tool-input-available');
+    assert(rQ.status === 200 && upQ.calls.length === 2 && textOf(chunksQ) === '流式拼接后的答案。' && inputsQ.length === 2 && inputsQ.map(c => c.input?.query).sort().join(',') === '融资 新闻,部署' && new Set(inputsQ.map(c => c.toolCallId)).size === 2 && [...retQ.embedQueries].sort().join(',') === '融资 新闻,部署', `46p. arguments 跨增量的两个工具调用：拼回两个完整调用（各自的 id / 查询）、各检索一次，实际 ${JSON.stringify(inputsQ.map(c => [c.toolCallId, c.input]))} embed=${JSON.stringify(retQ.embedQueries)}`);
+    assert(countTypes(chunksQ, 'tool-output-available') === 2 && toolResultTexts(upQ.calls[1].body).length === 2 && countTypes(chunksQ, 'tool-input-error') === 0, `46p2. 没有因增量拼残导致的 tool-input-error；两份结果都回喂，实际 ${JSON.stringify(chunksQ.filter(c => String(c.type).startsWith('tool-')).map(c => c.type))}`);
+
+    // A6：两路里有一路检索失败（embed 抛错）：失败的那路摘要 hitCount=0、给模型回喂「检索服务暂时不可用」，
+    // 另一路照常；模型仍能依据成功的那路作答，不触发恢复（工具内部兜住检索错误，异常不外抛）
+    resetWikiAskStateForTests();
+    const retR = mockRetrieval(q => (q.includes('融资') ? [MATCH_A, MATCH_C] : []), { failEmbed: q => q.includes('部署') });
+    const upR2 = mockUpstream({ deepseek: call => sseResponse(isFirstStep(call.body) ? dualToolCallSse('融资 新闻', '部署') : textSse('只依据成功的那路作答[1]。')) });
+    const rR2 = await ask(makeEnvFrom(retR, DEEPSEEK_ONLY), {}, { fetch: upR2.fetch });
+    const chunksR = parseSse(rR2.text);
+    const outputsR = chunksR.filter(c => c.type === 'tool-output-available').map(c => c.output as { query: string; hitCount: number });
+    const resultsR = toolResultTexts(upR2.calls[1].body);
+    assert(rR2.status === 200 && upR2.calls.length === 2 && textOf(chunksR) === '只依据成功的那路作答[1]。' && outputsR.length === 2 && outputsR.some(o => o.query === '部署' && o.hitCount === 0) && outputsR.some(o => o.query === '融资 新闻' && o.hitCount === 2) && resultsR.length === 2 && resultsR.some(t => t.includes('检索服务暂时不可用')) && resultsR.some(t => citedNumbers(t).join(',') === '1,2') && !rR2.logs.some(l => l.includes('stage=recover')) && !rR2.text.includes('embed boom'), `46q. 并发两路里一路检索失败：该路 hitCount=0 并如实回喂、另一路照常、不触发恢复、异常原文不出站，实际 outputs=${JSON.stringify(outputsR)} results=${JSON.stringify(resultsR.map(t => t.slice(0, 16)))} logs=${JSON.stringify(rR2.logs.filter(l => l.includes('stage=')))}`);
+    assert(rR2.logs.some(l => l.includes('tool=site_search query="部署" fail stage=embed')) && rR2.logs.filter(l => l.includes('tool=site_search') && !l.includes(' fail ')).length === 1, `46q2. 失败的一路记 stage=embed、成功的一路记命中数，实际 ${JSON.stringify(rR2.logs.filter(l => l.includes('tool=')))}`);
+    resetWikiAskStateForTests();
+
+    // 官方错误形态（2027-01-01 实测，OpenAI 形态的嵌套 error 对象）：模型名错误 → 400 invalid_request_error。
+    // 按状态码归类、在首内容之前切下一家——通用 failover 覆盖，不需要特判
+    resetWikiAskStateForTests();
+    const upM = mockUpstream({ deepseek: () => deepseekError(400, 'invalid_request_error', DS_MODEL_ERROR), zhipu: polite('模型名错误时切到的回答') });
     const aiM = mockAIBinding();
     const rM = await ask(makeEnv(aiM, mockVectorize(aiM, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upM.fetch });
-    assert(rM.status === 200 && textOf(parseSse(rM.text)) === '模型不存在时切到的回答' && rM.logs.some(l => l.includes('stage=agent provider=siliconflow fail reason=http_400 detail=HTTP 400')), `46c2. SiliconFlow 400（模型不存在）→ http_400 并切换，实际 ${JSON.stringify(rM.logs)}`);
-    assert(!rM.text.includes('Model does not exist') && !rM.logs.some(l => l.includes('Model does not exist')), '46c3. 上游错误原文既不出站也不进日志');
+    assert(rM.status === 200 && textOf(parseSse(rM.text)) === '模型名错误时切到的回答' && rM.logs.some(l => l.includes('stage=agent provider=deepseek fail reason=http_400 detail=HTTP 400')), `46c2. DeepSeek 400（模型名错误 invalid_request_error）→ http_400 并切换，实际 ${JSON.stringify(rM.logs)}`);
+    assert(!rM.text.includes('supported API model names') && !rM.logs.some(l => l.includes('supported API model names')) && !rM.text.includes('invalid_request_error'), '46c3. 上游错误原文既不出站也不进日志');
 
-    // 402 余额不足：2026-12-25 国际站账号的真实形态（国内站账号目前余额正常）。按状态码归类的通用 failover 同样覆盖——
-    // 归类为 http_402、在首内容之前切下一家，不做任何特殊处理
+    // Key 无效 → 401 authentication_error（2027-01-01 实测形态）：同样是首内容之前失败，通用 failover 覆盖
+    resetWikiAskStateForTests();
+    const upAuth = mockUpstream({ deepseek: () => deepseekError(401, 'authentication_error', DS_AUTH_ERROR), zhipu: polite('Key 无效时切到的回答') });
+    const aiAuth = mockAIBinding();
+    const rAuth = await ask(makeEnv(aiAuth, mockVectorize(aiAuth, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upAuth.fetch });
+    assert(rAuth.status === 200 && textOf(parseSse(rAuth.text)) === 'Key 无效时切到的回答' && upAuth.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu' && rAuth.logs.some(l => l.includes('stage=agent provider=deepseek fail reason=http_401 detail=HTTP 401')), `46c7. DeepSeek 401（Key 无效 authentication_error）→ http_401 并切换，实际 ${upAuth.calls.map(c => c.provider)} ${JSON.stringify(rAuth.logs)}`);
+    assert(!rAuth.text.includes(DS_AUTH_ERROR) && !rAuth.logs.some(l => l.includes(DS_AUTH_ERROR)) && !rAuth.text.includes('authentication_error') && getLastGoodProviderIdForTests() === 'zhipu', `46c8. 401 的原文不出站不进日志；返回 401 的一家不会被记为 last-known-good，实际 ${JSON.stringify(rAuth.logs)} last=${getLastGoodProviderIdForTests()}`);
+
+    // 402 余额不足：官方文档写明余额不足返回 402（Insufficient Balance）——余额是 DeepSeek 的天然上限。
+    // 按状态码归类的通用 failover 覆盖：归类为 http_402、在首内容之前切下一家，不做任何特殊处理
     resetWikiAskStateForTests();
     const aiD = mockAIBinding();
-    const upD = mockUpstream({ siliconflow: () => siliconflowError(402, 30001, SF_BALANCE_ERROR), zhipu: polite('余额不足后切到的回答') });
+    const upD = mockUpstream({ deepseek: () => deepseekError(402, 'insufficient_balance', DS_BALANCE_ERROR), zhipu: polite('余额不足后切到的回答') });
     const rD = await ask(makeEnv(aiD, mockVectorize(aiD, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upD.fetch });
-    assert(rD.status === 200 && textOf(parseSse(rD.text)) === '余额不足后切到的回答' && upD.calls.map(c => c.provider).join(',') === 'siliconflow,zhipu,zhipu', `46d. SiliconFlow 402（余额不足）→ 切下一家并正常回答，实际 ${upD.calls.map(c => c.provider)} "${textOf(parseSse(rD.text))}"`);
-    assert(rD.logs.some(l => l.includes('stage=agent provider=siliconflow fail reason=http_402 detail=HTTP 402')), `46e. 归类为 http_402（按状态码，不依赖错误体的形状），实际 ${JSON.stringify(rD.logs)}`);
-    assert(!rD.text.includes(SF_BALANCE_ERROR) && !rD.logs.some(l => l.includes(SF_BALANCE_ERROR)) && !rD.text.includes('30001') && !rD.logs.some(l => l.includes('30001')), '46f. 上游错误原文（含「余额不足」的 message / code）既不出站也不进日志');
+    assert(rD.status === 200 && textOf(parseSse(rD.text)) === '余额不足后切到的回答' && upD.calls.map(c => c.provider).join(',') === 'deepseek,zhipu,zhipu', `46d. DeepSeek 402（余额不足）→ 切下一家并正常回答，实际 ${upD.calls.map(c => c.provider)} "${textOf(parseSse(rD.text))}"`);
+    assert(rD.logs.some(l => l.includes('stage=agent provider=deepseek fail reason=http_402 detail=HTTP 402')), `46e. 归类为 http_402（按状态码，不依赖错误体的形状），实际 ${JSON.stringify(rD.logs)}`);
+    assert(!rD.text.includes(DS_BALANCE_ERROR) && !rD.logs.some(l => l.includes(DS_BALANCE_ERROR)) && !rD.text.includes('insufficient_balance') && !rD.logs.some(l => l.includes('insufficient_balance')), '46f. 上游错误原文（含「余额不足」的 message / code）既不出站也不进日志');
     assert(getLastGoodProviderIdForTests() === 'zhipu', '46g. 返回 402 的一家不会被记为 last-known-good');
 
-    // 硅基流动的限流（429：50601 RPM / 50602 TPM）——同样是顶层 { code, message } 的错误体
-    let rateLimitCases = 0;
-    for (const [code, label] of [[50601, 'RPM'], [50602, 'TPM']] as const) {
-      resetWikiAskStateForTests();
-      const upR = mockUpstream({ siliconflow: () => siliconflowError(429, code, `${label} limit reached`), zhipu: polite('限流后切到的回答') });
-      const aiR = mockAIBinding();
-      const rR = await ask(makeEnv(aiR, mockVectorize(aiR, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upR.fetch });
-      rateLimitCases++;
-      assert(rR.status === 200 && textOf(parseSse(rR.text)) === '限流后切到的回答' && rR.logs.some(l => l.includes('provider=siliconflow fail reason=http_429 detail=HTTP 429')), `46h. SiliconFlow 429（${label} limit）→ http_429 并切换，实际 ${JSON.stringify(rR.logs)}`);
-    }
-    assert(rateLimitCases === 2, '46h2. RPM / TPM 两种限流都覆盖到');
+    // 429：DeepSeek 按账号并发限流（不是硅基流动那种按来源 IP 的 RPM / TPM）——同样是 OpenAI 形态的错误体、同样按状态码切换
+    resetWikiAskStateForTests();
+    const upR = mockUpstream({ deepseek: () => deepseekError(429, 'rate_limit_exceeded', 'Rate limit reached for this account'), zhipu: polite('限流后切到的回答') });
+    const aiR = mockAIBinding();
+    const rR = await ask(makeEnv(aiR, mockVectorize(aiR, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upR.fetch });
+    assert(rR.status === 200 && textOf(parseSse(rR.text)) === '限流后切到的回答' && rR.logs.some(l => l.includes('provider=deepseek fail reason=http_429 detail=HTTP 429')), `46h. DeepSeek 429（限流）→ http_429 并切换，实际 ${JSON.stringify(rR.logs)}`);
 
     // 三个有 Key 的条目首调全部失败 → 按规范顺序试完三个再进 Workers AI 兜底（按请求体的 model 逐个核对）
     resetWikiAskStateForTests();
     const aiChain = mockAIBinding(() => workersAiStream('兜底接管'));
     const upChain = mockUpstream({
-      siliconflow: () => siliconflowError(402, 30001, SF_BALANCE_ERROR),
+      deepseek: () => deepseekError(402, 'insufficient_balance', DS_BALANCE_ERROR),
       zhipu: () => errorResponse(429),
       'zhipu-4.5-flash': () => errorResponse(429),
     });
     const rChain = await ask(makeEnv(aiChain, mockVectorize(aiChain, DEFAULT_MATCHES).binding, BOTH_KEYS), {}, { fetch: upChain.fetch });
-    assert(textOf(parseSse(rChain.text)) === '兜底接管' && upChain.calls.map(c => `${c.provider}(${c.body.model})`).join(' → ') === 'siliconflow(Qwen/Qwen3-8B) → zhipu(glm-4.7-flash) → zhipu-4.5-flash(glm-4.5-flash)', `46i. 规范顺序 SiliconFlow → 智谱 glm-4.7-flash → 智谱 glm-4.5-flash → Workers AI，实际 ${upChain.calls.map(c => `${c.provider}(${c.body.model})`).join(' → ')}`);
+    assert(textOf(parseSse(rChain.text)) === '兜底接管' && upChain.calls.map(c => `${c.provider}(${c.body.model})`).join(' → ') === 'deepseek(deepseek-flash) → zhipu(glm-4.7-flash) → zhipu-4.5-flash(glm-4.5-flash)', `46i. 规范顺序 deepseek(deepseek-flash) → zhipu(glm-4.7-flash) → zhipu-4.5-flash(glm-4.5-flash) → Workers AI，实际 ${upChain.calls.map(c => `${c.provider}(${c.body.model})`).join(' → ')}`);
     assert(chatRuns(aiChain).length === 1, `46j. 三个条目都失败后才调用 Workers AI，实际 ${chatRuns(aiChain).length}`);
 
-    // 整条链里只有一个有 Key 的条目（只配 SILICONFLOW_API_KEY）：恢复候选 = [刚失败的那家, Workers AI]
+    // 整条链里只有一个有 Key 的条目（只配 DEEPSEEK_API_KEY）：恢复候选 = [刚失败的那家, Workers AI]
     resetWikiAskStateForTests();
     const aiOne = mockAIBinding();
-    const upOne = mockUpstream({ siliconflow: scripted(() => errorResponse(402), () => sseResponse(textSse('同一家补上的回答[1]。'))) });
-    const rOne = await ask(makeEnv(aiOne, mockVectorize(aiOne, DEFAULT_MATCHES).binding, SF_ONLY), {}, { fetch: upOne.fetch });
-    assert(textOf(parseSse(rOne.text)) === '同一家补上的回答[1]。' && upOne.calls.map(c => `${c.provider}:${isToolless(c.body) ? 'toolless' : 'agent'}`).join(',') === 'siliconflow:agent,siliconflow:agent,siliconflow:toolless', `46k. 一家有 Key：恢复候选 = [failed, workers-ai]——刚失败的那家再试一次（无工具）就答上了，实际 ${upOne.calls.map(c => `${c.provider}:${isToolless(c.body) ? 'toolless' : 'agent'}`).join(',')}`);
-    assert(rOne.logs.some(l => l.includes('stage=recover reason=http_402 start attempts=2')) && rOne.logs.some(l => l.includes('stage=recover reason=http_402 done attempt=siliconflow')), `46l. 日志：候选数 2、由 siliconflow 恢复成功，实际 ${JSON.stringify(rOne.logs)}`);
+    const upOne = mockUpstream({ deepseek: scripted(() => errorResponse(402), () => sseResponse(textSse('同一家补上的回答[1]。'))) });
+    const rOne = await ask(makeEnv(aiOne, mockVectorize(aiOne, DEFAULT_MATCHES).binding, DEEPSEEK_ONLY), {}, { fetch: upOne.fetch });
+    assert(textOf(parseSse(rOne.text)) === '同一家补上的回答[1]。' && upOne.calls.map(c => `${c.provider}:${isToolless(c.body) ? 'toolless' : 'agent'}`).join(',') === 'deepseek:agent,deepseek:agent,deepseek:toolless', `46k. 一家有 Key：恢复候选 = [failed, workers-ai]——刚失败的那家再试一次（无工具）就答上了，实际 ${upOne.calls.map(c => `${c.provider}:${isToolless(c.body) ? 'toolless' : 'agent'}`).join(',')}`);
+    assert(rOne.logs.some(l => l.includes('stage=recover reason=http_402 start attempts=2')) && rOne.logs.some(l => l.includes('stage=recover reason=http_402 done attempt=deepseek')), `46l. 日志：候选数 2、由 deepseek 恢复成功，实际 ${JSON.stringify(rOne.logs)}`);
 
     // 同一家恢复也失败 → Workers AI 接上（它恒为最后一个候选）
     resetWikiAskStateForTests();
     const aiTwo = mockAIBinding(() => workersAiStream('Workers AI 补上的回答[2]。'));
-    const upTwo = mockUpstream({ siliconflow: scripted(() => errorResponse(402), () => errorResponse(429)) });
-    const rTwo = await ask(makeEnv(aiTwo, mockVectorize(aiTwo, DEFAULT_MATCHES).binding, SF_ONLY), {}, { fetch: upTwo.fetch });
+    const upTwo = mockUpstream({ deepseek: scripted(() => errorResponse(402), () => errorResponse(429)) });
+    const rTwo = await ask(makeEnv(aiTwo, mockVectorize(aiTwo, DEFAULT_MATCHES).binding, DEEPSEEK_ONLY), {}, { fetch: upTwo.fetch });
     assert(textOf(parseSse(rTwo.text)) === 'Workers AI 补上的回答[2]。' && upTwo.calls.length === 3 && chatRuns(aiTwo).length === 1, `46m. 一家有 Key：同一家恢复失败 → Workers AI 接上，实际 keyed=${upTwo.calls.length} workers-ai=${chatRuns(aiTwo).length}`);
     resetWikiAskStateForTests();
   }
@@ -2032,7 +2212,7 @@ async function main() {
     resetWikiAskStateForTests();
     const ai5 = mockAIBinding(() => workersAiStream('兜底的答案[1]。'));
     const up5 = mockUpstream({
-      zhipu: call => isFirstStep(call.body) ? sseResponse(toolCallSse({ query: '融资' })) : sseResponse(errorResponse(429)),
+      zhipu: call => isFirstStep(call.body) ? sseResponse(toolCallSse({ query: '融资' })) : errorResponse(429),
       'zhipu-4.5-flash': () => sseResponse(leakSse()),
     });
     const r5 = await ask(makeEnv(ai5, mockVectorize(ai5, DEFAULT_MATCHES).binding, ZHIPU_ONLY), {}, { fetch: up5.fetch });
@@ -2040,6 +2220,9 @@ async function main() {
     // 恢复候选顺序：另一家（glm-4.5-flash）→ 刚失败的那家（zhipu，再试一次仍 429）→ Workers AI
     assert(up5.calls.map(c => c.provider).join(',') === 'zhipu,zhipu,zhipu-4.5-flash,zhipu' && textOf(chunks5) === '兜底的答案[1]。' && countTypes(chunks5, 'text-start') === 1, `56a. 恢复流泄漏 → 作废 → 下一位候选 → Workers AI 接上，客户端只看到兜底答案，实际 ${up5.calls.map(c => c.provider).join(',')} "${textOf(chunks5)}"`);
     assert(r5.logs.some(l => l.includes('attempt=zhipu-4.5-flash fail reason=empty detail=tool-call markup emitted as text')) && r5.logs.some(l => l.includes('attempt=workers-ai ok')), `56b. 日志记录恢复流泄漏，实际 ${JSON.stringify(r5.logs)}`);
+    // 第 2 步必须真的是 429 路径。此前的写法把 errorResponse(429) 又包了一层 sseResponse(...)：上游实际返回的是
+    // 200 + "[object Response]"，SDK 抛 TypeError → 走的是 api_error，上面注释里的「仍 429」名不副实（那也是个存量类型错误）
+    assert(r5.logs.some(l => l.includes('stage=agent provider=zhipu interrupted reason=http_429 detail=HTTP 429')) && r5.logs.some(l => l.includes('attempt=zhipu fail reason=http_429 detail=HTTP 429')), `56c. 提交后的中断 reason=http_429、刚失败的那家在恢复里再试仍是 http_429（真实的 429 路径，不是 api_error），实际 ${JSON.stringify(r5.logs.filter(l => l.includes('interrupted') || l.includes('attempt=zhipu ')))}`);
     resetWikiAskStateForTests();
   }
 

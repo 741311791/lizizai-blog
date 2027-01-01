@@ -33,7 +33,7 @@ export interface Env {
   VECTORIZE: VectorizeBinding;
   // AI 问答（/wiki/ask）的 LLM provider Key：都是可选的——任何一把到位即可用，
   // 全缺时端点走 Workers AI 兜底 / 纯检索降级，部署不阻塞
-  SILICONFLOW_API_KEY?: string;
+  DEEPSEEK_API_KEY?: string;
   ZHIPU_API_KEY?: string;
 }
 
